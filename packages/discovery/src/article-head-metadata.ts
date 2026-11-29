@@ -9,6 +9,7 @@ import { extractDsawspArticlePreviewImage, fetchDsawspArticlePreviewImage } from
 import { extractFamiliesForCleanAirPublishedDate } from './families-for-clean-air-date';
 import { fetchPublisherArticleMetadata, type PublisherArticleMetadataTarget } from './article-metadata-fetch';
 import { publisherPublicationDate } from './publisher-publication-date';
+import { passwordFormMarker, protectedHeadline, type PublisherRestriction } from './admission-evidence';
 export { publisherPublicationDate } from './publisher-publication-date';
 
 const MAX_HEAD_BYTES = 256 * 1024;
@@ -82,6 +83,7 @@ type NativeMetadata = {
   publishedAt?: string | null;
   publishedAtConflict?: boolean;
   structuredImages?: string[];
+  publicContent?: boolean;
 };
 
 function text(value: unknown): string | null {
@@ -185,7 +187,7 @@ function markedArticleMetadata(document: DefaultTreeAdapterTypes.Document, url: 
   expectedTitles: string[], headings: MarkedElement[], identity?: ArticleIdentity): NativeMetadata {
   const articleType = /(?:^|[/#])(?:[a-z]*Article|BlogPosting)(?:\s|$)/i;
   const scopes: Array<{ matchesUrl: boolean; containsArticle: boolean; fields: Record<'explicitHeadline' | 'author' | 'publishedAt', string[]>;
-    images: string[] }> = [];
+    images: string[]; publicContent: boolean }> = [];
   type Scope = typeof scopes[number];
   const stack = document.childNodes.map(node => ({ node, scope: null as Scope | null }));
   while (stack.length) {
@@ -207,7 +209,7 @@ function markedArticleMetadata(document: DefaultTreeAdapterTypes.Document, url: 
       if (itemId && !sameArticle(itemId, url, identity)) continue;
       if (!scope) {
         scope = { matchesUrl: Boolean(itemId), containsArticle: tag === 'article',
-          fields: { explicitHeadline: [], author: [], publishedAt: [] }, images: [] };
+          fields: { explicitHeadline: [], author: [], publishedAt: [] }, images: [], publicContent: false };
         scopes.push(scope);
       } else if (tag === 'article') {
         if (scope.containsArticle) continue;
@@ -220,6 +222,13 @@ function markedArticleMetadata(document: DefaultTreeAdapterTypes.Document, url: 
         const value = text(raw);
         if (value) scope.fields[field].push(value);
       };
+      if (properties.includes('articlebody') || (attrs.get('class') ?? '').split(/\s+/).includes('entry-content')) {
+        // WordPress password placeholders put their message inside a form.
+        // Check for visible article structure, without extracting its text.
+        scope.publicContent ||= elementChildren(node).slice(0, 4).some(child =>
+          child.tagName === 'p' && !attribute(child, 'hidden') && attribute(child, 'aria-hidden') !== 'true' &&
+          child.childNodes.some(part => part.nodeName === '#text' && 'value' in part && part.value.trim()));
+      }
       if (tag === 'h1' || properties.includes('headline')) {
         save('explicitHeadline', attrs.get('content') ?? markedText(node));
       }
@@ -251,7 +260,7 @@ function markedArticleMetadata(document: DefaultTreeAdapterTypes.Document, url: 
     verifiedHeadline: scope.matchesUrl || matchedByTitle.includes(scope) ? explicitHeadline : null,
     author: uniqueValue(scope.fields.author),
     ...publicationEvidence(scope.fields.publishedAt),
-    structuredImages: scope.images,
+    structuredImages: scope.images, publicContent: scope.publicContent,
   };
 }
 
@@ -421,11 +430,10 @@ function webflowArticleHeader(document: DefaultTreeAdapterTypes.Document, headin
     if (position !== 0 && current !== heading) break;
     current = parent;
   }
-  const today = new Date().toISOString();
   const dates = labelledDates.map(value => publisherPublicationDate(value));
   const distinct = new Set(dates);
   const value = dates[0];
-  const publishedAt = value && distinct.size === 1 && value <= today.slice(0, value.length) ? value : null;
+  const publishedAt = value && distinct.size === 1 ? value : null;
   const primary = Boolean(headerContext || labelledDates.length);
   const article = articleType || head.verifiedHeadline || matchingUrls.length && publishedAt ||
     knownPermalink && (matchingUrls.length || labelledDates.length);
@@ -450,6 +458,8 @@ export type ArticleHeadMetadata = {
   verifiedHeadline?: string | null;
   publishedAtConflict?: boolean;
   structuredImages?: string[];
+  restriction?: PublisherRestriction;
+  publicArticle?: boolean;
 };
 
 export function extractArticleHeadMetadata(htmlHead: string, requestUrl?: string,
@@ -486,7 +496,11 @@ export function extractArticleHeadMetadata(htmlHead: string, requestUrl?: string
   const publication = structured.publishedAt || structured.publishedAtConflict ? structured
     : dateProperties.some(name => metadata.has(name) && metadata.get(name) === null)
       ? { publishedAtConflict: true } : publicationEvidence(dateProperties.map(title));
+  const passwordRequired = metadata.get('article:access_status')?.toLowerCase() === 'password_required';
+  const restriction = passwordRequired ? 3 : [structured.explicitHeadline,
+    title('og:title'), title('twitter:title'), htmlTitle].some(protectedHeadline) ? 2 : undefined;
   return {
+    ...(restriction ? { restriction } : {}),
     ...(structured.explicitHeadline ? { explicitHeadline: structured.explicitHeadline } : {}),
     ...(structured.verifiedHeadline && requestUrl && sameArticle(requestUrl, requestUrl, identity)
       ? { verifiedHeadline: structured.verifiedHeadline } : {}),
@@ -540,11 +554,21 @@ export function extractPublisherArticleMetadata(html: string, url: string,
   const visible = webflow && headings.length === 1
     ? webflowArticleHeader(document, headings[0], url, head, identity) : {};
   const markedVerified = sameArticle(url, url, identity) ? marked.verifiedHeadline : null;
+  const visibleHeadline = headings.length === 1 ? text(markedText(headings[0]!)) : null;
+  const canonicalLink = (html.split(/<body\b/i, 1)[0]?.match(/<link\b[^>]*>/gi) ?? [])
+    .map(metaAttributes).find(attrs => attrs.get('rel')?.toLowerCase() === 'canonical')?.get('href');
+  const matchesCanonical = Boolean(canonicalLink && sameArticle(canonicalLink, url, identity));
+  const verifiedHeadline = visible.verifiedHeadline ?? markedVerified ??
+    (matchesCanonical && visibleHeadline && titles.includes(visibleHeadline) ? visibleHeadline : head.verifiedHeadline);
+  const restriction = passwordFormMarker(html) ? 3 : head.restriction ||
+    ([visibleHeadline, marked.explicitHeadline].some(protectedHeadline) ? 2 : undefined);
+  const publicArticle = !restriction && Boolean(verifiedHeadline && verifiedHeadline === visibleHeadline &&
+    marked.publicContent);
   const dateConflict = head.publishedAtConflict || !head.publishedAt && marked.publishedAtConflict;
   return {
     ...head,
     explicitHeadline: visible.explicitHeadline ?? marked.explicitHeadline ?? head.explicitHeadline,
-    verifiedHeadline: visible.verifiedHeadline ?? markedVerified ?? head.verifiedHeadline,
+    verifiedHeadline, restriction, publicArticle,
     author: head.author ?? marked.author ?? null,
     ...(dateConflict ? { publishedAtConflict: true } : {}),
     publishedAt: dateConflict ? null : head.publishedAt ?? marked.publishedAt ?? visible.publishedAt ?? null,
@@ -553,7 +577,7 @@ export function extractPublisherArticleMetadata(html: string, url: string,
 }
 
 type VisibleOptions = { enabled: true; needAuthor: boolean; needDate: boolean;
-  needImage: boolean; needHeadline: boolean; expectedTitle?: string };
+  needImage: boolean; needHeadline: boolean; expectedTitle?: string; verifyAccess?: boolean };
 
 export function previewImageFromPublisherMetadata(metadata: ArticleHeadMetadata, url: string,
   source: Pick<Source, 'source_key' | 'canonical_domain'>): string | null {
@@ -584,8 +608,10 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
   let webflow = false;
   let earlyPrefixAt = 32 * 1024;
   const identity = { canonicalUrl, source };
+  const accessProbeComplete = () => bytes >= 32 * 1024 || /<\/body\s*>/i.test(html);
   const finish = (head: ArticleHeadMetadata, prefix = '', partialFailure = false) => {
     const metadata = prefix ? extractPublisherArticleMetadata(prefix, url, options?.expectedTitle, head, identity) : head;
+    if (metadata.restriction) return { metadata, visibleImage: null, partialFailure };
     if (prefix && source.source_key === 'families-for-clean-air' &&
         options?.needDate && options.expectedTitle && !metadata.publishedAt && !metadata.publishedAtConflict) {
       metadata.publishedAt = extractFamiliesForCleanAirPublishedDate(prefix, options.expectedTitle);
@@ -624,28 +650,29 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
           const htmlHead = html.slice(0, closingHead.index);
           head = extractArticleHeadMetadata(htmlHead, url, identity);
           webflow = Boolean(options && webflowMarkers(htmlHead));
-          if (!options || (!options.needAuthor || head.author) && (!options.needDate || head.publishedAt) &&
+          if (head.restriction === 3 || !options || !options.verifyAccess && accessProbeComplete() &&
+              (!options.needAuthor || head.author) && (!options.needDate || head.publishedAt) &&
               (!options.needHeadline || !webflow && head.explicitHeadline) &&
-              (!options.needImage || previewImageFromPublisherMetadata(head, url, source))) return finish(head);
+              (!options.needImage || previewImageFromPublisherMetadata(head, url, source))) return finish(head, html);
         } else {
           const metadata = extractArticleHeadMetadata(headOnly, url, identity);
           webflow = Boolean(options && webflowMarkers(headOnly));
-          if (body && webflow) {
+          if (body && (webflow || options)) {
             // HTML may omit the explicit head end tag before opening the body.
             head = metadata;
-          } else if (!(webflow && options?.needHeadline) && hasSufficientEarlyMetadata(metadata) &&
-              (!options || body || (!options.needAuthor || metadata.author) &&
-                (!options.needHeadline || metadata.explicitHeadline))) return finish(metadata);
+          } else if (!options && hasSufficientEarlyMetadata(metadata)) return finish(metadata);
           if (body && !head) {
             if (options && hasPartial(metadata)) return finish(metadata);
             throw new ScanError('article_head_incomplete');
           }
         }
       }
-      if (head && options && !(webflow && options.needHeadline) && bytes >= earlyPrefixAt && bytes < MAX_HEAD_BYTES) {
+      if (head && options && (/<\/body\s*>/i.test(html) ||
+          !(webflow && options.needHeadline) && bytes >= earlyPrefixAt && bytes < MAX_HEAD_BYTES)) {
         earlyPrefixAt = bytes + 64 * 1024;
         const result = finish(head, html);
-        if ((!options.needAuthor || result.metadata.author) && (!options.needDate || result.metadata.publishedAt) &&
+        if (result.metadata.restriction === 3 || /<\/body\s*>/i.test(html) ||
+            (!options.verifyAccess || result.metadata.publicArticle) && (!options.needAuthor || result.metadata.author) && (!options.needDate || result.metadata.publishedAt) &&
             (!options.needHeadline || result.metadata.explicitHeadline) &&
             (!options.needImage || result.visibleImage || previewImageFromPublisherMetadata(result.metadata, url, source))) return result;
       }
@@ -695,6 +722,8 @@ export async function fetchArticleHeadMetadata(article: string | PublisherArticl
     } as const : undefined);
     const { metadata, visibleImage, partialFailure } = await readHtmlHead(response,
       signal, requestUrl, source, target.canonical_url, visible);
+    if (metadata.restriction) return { ...metadata, previewUrl: null, previewError: 'publisher_restriction',
+      checkedAt: new Date().toISOString(), partialFailure, recovered };
     const candidates = [metadata.ogImage, metadata.twitterImage, ...(metadata.structuredImages ?? [])]
       .filter((value): value is string => Boolean(value));
     let preview = previewImageFromPublisherMetadata(metadata, requestUrl, source) ?? visibleImage;

@@ -135,7 +135,7 @@ assert.equal(publisherPublicationDate('2026-09-17T00:00:00+01:00'), '2026-09-16T
 assert.equal(publisherPublicationDate('2026-02-29T00:00:00'), null);
 assert.equal(publisherPublicationDate('November 18 2026'), '2026-11-18');
 assert.equal(publisherPublicationDate('November 31, 2026'), null);
-assert.equal(publisherPublicationDate('1 January 9999'), null);
+assert.equal(publisherPublicationDate('1 January 9999'), '9999-01-01');
 
 // Regression using the reported UK100 headline, publication label and image markup.
 const uk100Source = { ...source, source_key: 'manual-54fe264e4b18', name: 'uk100.org', canonical_domain: 'uk100.org' };

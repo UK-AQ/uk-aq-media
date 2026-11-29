@@ -1,8 +1,10 @@
+import { ADMISSION_TABLE, admissionApprovalSql, admissionOpenSql } from './admission-state';
 import {
   initialEditorialState, normaliseArticleAuthorForStorage, publisherAdmissionSql,
   type AuthorRule, type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import { GLOBAL_ACTION_PLAN_SOURCE_KEY } from './global-action-plan';
+import { NEWS_INDEX_SOURCE_KEYS } from './news-index';
 import { metadataEditProtectedSql } from './article-metadata-work';
 
 export function publicationAuthorRule(rules: AuthorRule[]): AuthorRule | null {
@@ -34,7 +36,7 @@ const UPDATE_DISCOVERY_TIMESTAMPS_SQL = `
     last_seen_at = max(media_articles.last_seen_at, excluded.last_seen_at),
     updated_at = max(media_articles.updated_at, excluded.updated_at)`;
 
-export const ARTICLE_CONFLICT_UPDATE_SQL = `${UPDATE_DISCOVERY_TIMESTAMPS_SQL},
+const UPDATE_DISCOVERY_ATTRIBUTION_SQL = `
     source_key = CASE WHEN EXISTS (
       SELECT 1 FROM media_article_discovery_evidence e
       WHERE e.article_id = media_articles.id AND e.provider_key = 'gdelt'
@@ -58,7 +60,9 @@ export const ARTICLE_CONFLICT_UPDATE_SQL = `${UPDATE_DISCOVERY_TIMESTAMPS_SQL},
       SELECT 1 FROM media_article_discovery_evidence e
       WHERE e.article_id = media_articles.id
         AND e.provider_key IN ('publisher_rss', 'publisher_web_index')
-    ) THEN excluded.publisher ELSE media_articles.publisher END,
+    ) THEN excluded.publisher ELSE media_articles.publisher END`;
+
+const UPDATE_DISCOVERY_METADATA_SQL = `
     published_at = CASE WHEN media_articles.published_at IS NULL AND excluded.published_at IS NOT NULL
       AND NOT ${metadataEditProtectedSql('media_articles.id', 'published-at')}
       THEN excluded.published_at ELSE media_articles.published_at END,
@@ -81,9 +85,15 @@ export const ARTICLE_CONFLICT_UPDATE_SQL = `${UPDATE_DISCOVERY_TIMESTAMPS_SQL},
         AND excluded.preview_metadata_checked_at IS NOT NULL
       THEN excluded.preview_metadata_checked_at
       ELSE coalesce(media_articles.preview_metadata_checked_at,
-        excluded.preview_metadata_checked_at) END,
+        excluded.preview_metadata_checked_at) END`;
+
+export const ARTICLE_CONFLICT_UPDATE_SQL = `${UPDATE_DISCOVERY_TIMESTAMPS_SQL},
+    ${UPDATE_DISCOVERY_ATTRIBUTION_SQL}, ${UPDATE_DISCOVERY_METADATA_SQL},
     status = CASE WHEN media_articles.status = 'pending'
       AND excluded.approval_method = 'trusted_author_auto'
+      AND ${admissionApprovalSql('media_articles.id')}
+      AND NOT EXISTS (SELECT 1 FROM ${ADMISSION_TABLE} d
+        WHERE d.canonical_url_hash = media_articles.canonical_url_hash AND d.held_article_id = media_articles.id)
       AND NOT EXISTS (SELECT 1 FROM media_article_possible_duplicates possible_duplicate_hold
         WHERE possible_duplicate_hold.article_id = media_articles.id
           AND possible_duplicate_hold.resolved_at IS NULL)
@@ -91,6 +101,9 @@ export const ARTICLE_CONFLICT_UPDATE_SQL = `${UPDATE_DISCOVERY_TIMESTAMPS_SQL},
       ELSE media_articles.status END,
     approval_method = CASE WHEN media_articles.status = 'pending'
       AND excluded.approval_method = 'trusted_author_auto'
+      AND ${admissionApprovalSql('media_articles.id')}
+      AND NOT EXISTS (SELECT 1 FROM ${ADMISSION_TABLE} d
+        WHERE d.canonical_url_hash = media_articles.canonical_url_hash AND d.held_article_id = media_articles.id)
       AND NOT EXISTS (SELECT 1 FROM media_article_possible_duplicates possible_duplicate_hold
         WHERE possible_duplicate_hold.article_id = media_articles.id
           AND possible_duplicate_hold.resolved_at IS NULL)
@@ -98,6 +111,9 @@ export const ARTICLE_CONFLICT_UPDATE_SQL = `${UPDATE_DISCOVERY_TIMESTAMPS_SQL},
       ELSE media_articles.approval_method END,
     approval_author_rule_key = CASE WHEN media_articles.status = 'pending'
       AND excluded.approval_method = 'trusted_author_auto'
+      AND ${admissionApprovalSql('media_articles.id')}
+      AND NOT EXISTS (SELECT 1 FROM ${ADMISSION_TABLE} d
+        WHERE d.canonical_url_hash = media_articles.canonical_url_hash AND d.held_article_id = media_articles.id)
       AND NOT EXISTS (SELECT 1 FROM media_article_possible_duplicates possible_duplicate_hold
         WHERE possible_duplicate_hold.article_id = media_articles.id
           AND possible_duplicate_hold.resolved_at IS NULL)
@@ -105,6 +121,9 @@ export const ARTICLE_CONFLICT_UPDATE_SQL = `${UPDATE_DISCOVERY_TIMESTAMPS_SQL},
       ELSE media_articles.approval_author_rule_key END,
     approved_at = CASE WHEN media_articles.status = 'pending'
       AND excluded.approval_method = 'trusted_author_auto'
+      AND ${admissionApprovalSql('media_articles.id')}
+      AND NOT EXISTS (SELECT 1 FROM ${ADMISSION_TABLE} d
+        WHERE d.canonical_url_hash = media_articles.canonical_url_hash AND d.held_article_id = media_articles.id)
       AND NOT EXISTS (SELECT 1 FROM media_article_possible_duplicates possible_duplicate_hold
         WHERE possible_duplicate_hold.article_id = media_articles.id
           AND possible_duplicate_hold.resolved_at IS NULL)
@@ -112,6 +131,9 @@ export const ARTICLE_CONFLICT_UPDATE_SQL = `${UPDATE_DISCOVERY_TIMESTAMPS_SQL},
       ELSE media_articles.approved_at END,
     revision = CASE WHEN media_articles.status = 'pending'
       AND excluded.approval_method = 'trusted_author_auto'
+      AND ${admissionApprovalSql('media_articles.id')}
+      AND NOT EXISTS (SELECT 1 FROM ${ADMISSION_TABLE} d
+        WHERE d.canonical_url_hash = media_articles.canonical_url_hash AND d.held_article_id = media_articles.id)
       AND NOT EXISTS (SELECT 1 FROM media_article_possible_duplicates possible_duplicate_hold
         WHERE possible_duplicate_hold.article_id = media_articles.id
           AND possible_duplicate_hold.resolved_at IS NULL)
@@ -119,6 +141,9 @@ export const ARTICLE_CONFLICT_UPDATE_SQL = `${UPDATE_DISCOVERY_TIMESTAMPS_SQL},
       ELSE media_articles.revision END,
     mutation_key = CASE WHEN media_articles.status = 'pending'
       AND excluded.approval_method = 'trusted_author_auto'
+      AND ${admissionApprovalSql('media_articles.id')}
+      AND NOT EXISTS (SELECT 1 FROM ${ADMISSION_TABLE} d
+        WHERE d.canonical_url_hash = media_articles.canonical_url_hash AND d.held_article_id = media_articles.id)
       AND NOT EXISTS (SELECT 1 FROM media_article_possible_duplicates possible_duplicate_hold
         WHERE possible_duplicate_hold.article_id = media_articles.id
           AND possible_duplicate_hold.resolved_at IS NULL)
@@ -127,13 +152,20 @@ export const ARTICLE_CONFLICT_UPDATE_SQL = `${UPDATE_DISCOVERY_TIMESTAMPS_SQL},
 
 export function persistArticle(db: D1Database, source: Source, article: DiscoveredArticle,
   matchedRules: AuthorRule[], approvalObservationKey: string | null,
-  now: string, isNewIdentity: boolean, provider: 'gdelt' | 'publisher' = 'publisher'): D1PreparedStatement {
+  now: string, isNewIdentity: boolean, provider: 'gdelt' | 'publisher' = 'publisher',
+  releaseToken?: string): D1PreparedStatement {
   const editorial = initialEditorialState(source, publicationAuthorRule(matchedRules));
   const storedAuthor = normaliseArticleAuthorForStorage(article.author, article.publisher ?? source.name);
   const possibleDuplicateCheck = isNewIdentity && editorial.status === 'approved';
   // Global Action Plan index observations leave previously stored metadata intact.
   const conflictUpdateSql = provider === 'gdelt' || source.source_key === GLOBAL_ACTION_PLAN_SOURCE_KEY
-    ? UPDATE_DISCOVERY_TIMESTAMPS_SQL : ARTICLE_CONFLICT_UPDATE_SQL;
+    ? UPDATE_DISCOVERY_TIMESTAMPS_SQL
+    : NEWS_INDEX_SOURCE_KEYS.includes(source.source_key)
+      // Source consolidation is scoped by migration. An overlapping listing
+      // cannot move a legacy article or change its permissions or provenance.
+      ? `${UPDATE_DISCOVERY_TIMESTAMPS_SQL}, ${UPDATE_DISCOVERY_METADATA_SQL}
+        WHERE media_articles.source_key = excluded.source_key`
+      : ARTICLE_CONFLICT_UPDATE_SQL;
   // Conflict updates preserve editorial decisions. Only Pending can be promoted by a later,
   // positively identified trusted-author observation; Rejected/Hidden always win.
   return db.prepare(`WITH possible_duplicate AS (
@@ -156,6 +188,9 @@ export function persistArticle(db: D1Database, source: Source, article: Discover
       CASE WHEN EXISTS (SELECT 1 FROM possible_duplicate) THEN NULL ELSE ? END,
       ?, ?
     WHERE ${publisherAdmissionSql([article.canonical_url, article.original_url, ...(article.publisher_resolved_urls ?? [])])}
+      AND ${admissionOpenSql('?')}
+      ${releaseToken ? `AND EXISTS (SELECT 1 FROM ${ADMISSION_TABLE}
+        WHERE canonical_url_hash = ? AND lease_token = ? AND released_at IS NOT NULL)` : ''}
     ${conflictUpdateSql}
     RETURNING id, revision`).bind(Number(possibleDuplicateCheck),
       ...possibleDuplicateBindings(source, article, storedAuthor),
@@ -165,7 +200,8 @@ export function persistArticle(db: D1Database, source: Source, article: Discover
       source.review_level, editorial.approval_method, editorial.approval_author_rule_key,
       article.preview_url, source.image_policy, article.display_title, article.display_title_origin,
       article.preview_metadata_checked_at, editorial.status === 'approved' ? now : null,
-      approvalObservationKey, now, now);
+      approvalObservationKey, now, now, article.canonical_url_hash,
+      ...(releaseToken ? [article.canonical_url_hash, releaseToken] : []));
 }
 
 export function persistPossibleDuplicateHold(db: D1Database, source: Source,

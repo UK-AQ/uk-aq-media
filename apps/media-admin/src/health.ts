@@ -6,6 +6,7 @@ import {
   configuredGlobalActionPlanIndex, GLOBAL_ACTION_PLAN_INDEX_ROUTE_KEY, GLOBAL_ACTION_PLAN_SOURCE_KEY,
   CLEAN_AIR_FUND_INDEX_ROUTE_KEY, CLEAN_AIR_FUND_RESOURCES_ROUTE_KEY,
   configuredCleanAirFundIndex, configuredCleanAirFundResources, PUBLISHER_RSS_ROUTES,
+  configuredNewsIndexRoute, NEWS_INDEX_SOURCE_KEYS,
   validatePublisherRssConfiguration, type PublisherRssConfigurationDiagnostic,
 } from '@uk-aq-media/discovery';
 
@@ -16,6 +17,7 @@ const DIRECT_SOURCE_KEYS = new Set<string>([
   'air-quality-news', 'the-guardian', 'clean-air-fund',
   'dsawsp', 'communities-against-woodsmoke', 'ncas', GLOBAL_ACTION_PLAN_SOURCE_KEY,
   ...PUBLISHER_RSS_SOURCE_KEYS,
+  ...NEWS_INDEX_SOURCE_KEYS,
 ]);
 const STALE_AFTER_MS = 5 * 60 * 60 * 1000;
 const LOG_WINDOW_MS = 45 * 24 * 60 * 60 * 1000;
@@ -61,7 +63,8 @@ function configuredRoutes(source: Source, guardianAuto: string[]): string[] {
   if (source.source_key === GLOBAL_ACTION_PLAN_SOURCE_KEY) {
     return configuredGlobalActionPlanIndex(source) ? [GLOBAL_ACTION_PLAN_INDEX_ROUTE_KEY] : [];
   }
-  return [];
+  const newsIndexRoute = configuredNewsIndexRoute(source);
+  return newsIndexRoute ? [newsIndexRoute] : [];
 }
 
 function sourceConfiguration(raw: SourceRow, guardianRules: Awaited<ReturnType<typeof loadAuthorRules>>): {

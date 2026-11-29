@@ -5,7 +5,8 @@ import {
 } from '@uk-aq-media/core';
 import {
   mediaDeterministicRelevanceFilter, normalisePublisherHeadline, verifiedPublisherName,
-  seedArticleMetadataWork,
+  seedArticleMetadataWork, publisherAdmissionEvidence, recordAdmission,
+  NEWS_INDEX_SOURCE_KEYS, newsIndexSourceMatches,
 } from '@uk-aq-media/discovery';
 import {
   persistArticle, persistDiscoveryEvidence, persistPossibleDuplicateHold,
@@ -118,7 +119,10 @@ Promise<{ sources: Source[]; scopes: ScopeRow[] }> {
 }
 
 function resolveSource(rawUrl: string, host: string, sources: Source[]): Source | null {
-  return sources.find(source => publisherHttpsUrl(rawUrl, source) !== null &&
+  const dedicated = sources.find(source => NEWS_INDEX_SOURCE_KEYS.includes(source.source_key) &&
+    newsIndexSourceMatches(rawUrl, source));
+  return dedicated ?? sources.find(source => newsIndexSourceMatches(rawUrl, source) &&
+    publisherHttpsUrl(rawUrl, source) !== null &&
     (domainMatchesBoundary(host, source.canonical_domain) ||
       source.source_key === 'the-independent')) ?? null;
 }
@@ -324,6 +328,10 @@ export async function ingestGdeltChunk(db: D1Database, input: unknown,
     if (!candidate.relevant) { relevanceFiltered++; continue; }
     if (!source) throw new Error('gdelt_uk_source_unavailable');
     const article = discoveredArticle(candidate, source);
+    const deferral = recordAdmission(db, source, { ...article, title: candidate.input.title },
+      'gdelt', 'web-ngrams', false, timestamp);
+    if (deferral) { statements.push(deferral); continue; }
+    if (publisherAdmissionEvidence(candidate.input, false, timestamp).deferred) continue;
     const isNewIdentity = !existingArticleHashes.has(article.canonical_url_hash);
     statements.push(persistArticle(db, source, article, [], null, timestamp, isNewIdentity, 'gdelt'));
     if (source.image_policy === 'remote_preview') {
@@ -355,7 +363,9 @@ export async function ingestGdeltChunk(db: D1Database, input: unknown,
     SELECT ?, ?, sum(blocked) FROM (${blockedCountSql})`)
     .bind(data.file_stamp, data.chunk_index));
   const promotedSql = promotionCandidates.length ? `(SELECT sum(promoted) FROM (${promotionCandidates.map(candidate =>
-    `SELECT CASE WHEN ${publisherAdmissionSql([candidate.canonical_url, candidate.input.url])} THEN 1 ELSE 0 END AS promoted`).join(' UNION ALL ')}))` : '0';
+    `SELECT CASE WHEN ${publisherAdmissionSql([candidate.canonical_url, candidate.input.url])} AND EXISTS (SELECT 1 FROM media_gdelt_candidates c
+      WHERE c.canonical_url_hash = '${candidate.canonical_url_hash}' AND c.promoted_article_id IS NOT NULL)
+      THEN 1 ELSE 0 END AS promoted`).join(' UNION ALL ')}))` : '0';
   statements.push(db.prepare(`INSERT INTO media_gdelt_file_chunks
     (file_stamp, chunk_index, payload_hash, candidate_count, candidates_inserted,
       candidates_updated, candidates_uk, candidates_non_uk, candidates_unknown,

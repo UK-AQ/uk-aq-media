@@ -352,9 +352,12 @@ export function parseRssItems(xml: string, maxItems: number,
       (guid['@_isPermaLink'] !== 'false' ? text(item.guid, 2048) : null);
     if (!title || !rawUrl) { invalid++; continue; }
     const date = text(item.pubDate, 100) ?? text(item['dc:date'], 100);
-    // Preserve the calendar date when an ISO feed timestamp has no timezone.
-    const localDate = date !== null && /^\d{4}-\d{2}-\d{2}T[\d:.]+$/.test(date);
-    const dateMs = date && !localDate ? Date.parse(date) : NaN;
+    // Keep calendar precision in ISO and written publisher dates. RSS pubDate
+    // also supports RFC 822 timestamps with an explicit time zone.
+    const dateMs = date && /\d{1,2}:\d{2}(?::\d{2})?\s*(?:[+-]\d{4}|[A-Z]{1,5})$/i.test(date) &&
+      !/^\d{4}-\d{2}-\d{2}/.test(date) ? Date.parse(date) : NaN;
+    const publishedAt = publisherPublicationDate(date) ??
+      (Number.isFinite(dateMs) ? new Date(dateMs).toISOString() : null);
     const creators = list(item['dc:creator'])
       .map(value => text(value, 300)).filter((value): value is string => value !== null);
     const rawPreviewCandidates: Array<readonly [RssPreviewCandidateKind, unknown]> = [
@@ -372,8 +375,7 @@ export function parseRssItems(xml: string, maxItems: number,
       title,
       raw_url: rawUrl,
       author: creators.length ? creators.join(' and ').slice(0, 300) : null,
-      published_at: localDate ? publisherPublicationDate(date)
-        : Number.isFinite(dateMs) ? new Date(dateMs).toISOString() : null,
+      published_at: publishedAt,
       categories: list(item.category).map(value => text(value, 100))
         .filter((category): category is string => category !== null).slice(0, 20),
       review_excerpt: options.review_description ? reviewDescription(rawDescription(item.description)) : null,

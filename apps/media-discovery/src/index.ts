@@ -1,5 +1,5 @@
 import {
-  enrichPersistedArticle, scheduleArticleMetadata, processReviewEvidence, scheduleReviewEvidence, DiscoveryMessageSchema, displayTitleNeuronRates, recordQueueFailure, runSourceScan,
+  schedulePublisherAdmission, recheckPublisherAdmission, enrichPersistedArticle, scheduleArticleMetadata, processReviewEvidence, scheduleReviewEvidence, DiscoveryMessageSchema, displayTitleNeuronRates, recordQueueFailure, runSourceScan,
   CAWS_INDEX_ROUTE_KEY, CLEAN_AIR_FUND_INDEX_ROUTE_KEY, CLEAN_AIR_FUND_RESOURCES_ROUTE_KEY,
   configuredCawsIndex, configuredCleanAirFundIndex, configuredCleanAirFundResources,
   configuredDsawspIndex,
@@ -7,6 +7,7 @@ import {
   configuredFamiliesForCleanAirIndex, FAMILIES_FOR_CLEAN_AIR_INDEX_ROUTE_KEY,
   FAMILIES_FOR_CLEAN_AIR_SOURCE_KEY,
   configuredNcasRouteKeys, configuredPublisherRssRouteKeys, DSAWSP_INDEX_ROUTE_KEY,
+  configuredNewsIndexRoute, NEWS_INDEX_SOURCE_KEYS,
   scheduledGuardianRouteKeys,
   publisherRssCooldowns, publisherRssDeliveryGate, ScanError,
   type DiscoveryMessage, type DisplayTitleAiRuntime,
@@ -31,6 +32,11 @@ async function scheduleMetadata(env: MediaDiscoveryEnv): Promise<void> {
   try { await scheduleArticleMetadata(env.MEDIA_DB, env.MEDIA_DISCOVERY_QUEUE,
     env.MEDIA_METADATA_DISPATCH_LIMIT); }
   catch { console.warn(JSON.stringify({ event: 'publisher_metadata_schedule_failed' })); }
+}
+
+async function scheduleAdmission(env: MediaDiscoveryEnv): Promise<void> {
+  try { await schedulePublisherAdmission(env.MEDIA_DB, env.MEDIA_DISCOVERY_QUEUE); }
+  catch { console.warn(JSON.stringify({ event: 'publisher_admission_schedule_failed' })); }
 }
 
 async function reconcileSocialQueues(env: MediaDiscoveryEnv): Promise<void> {
@@ -166,7 +172,7 @@ async function enqueueScheduledDiscovery(env: MediaDiscoveryEnv): Promise<number
     // Request data never participates in this internally selected, bounded work list.
     const [aqn, guardian, bbc, sky, independent, carbonBrief, openaq, physOrg, exeter,
       impactOnUrbanHealth, seeTheAir, climateWithBrian, healthyAirCoalition, familiesForCleanAir, mumsForLungs, breatheLondonCommunities,
-      cleanAirFund, dsawsp, caws, ncas, globalActionPlan] = await Promise.all([
+      cleanAirFund, dsawsp, caws, ncas, globalActionPlan, ...newsIndexes] = await Promise.all([
       loadSource(env.MEDIA_DB, 'air-quality-news'),
       loadSource(env.MEDIA_DB, 'the-guardian'),
       loadPublisherRssSource(env.MEDIA_DB, 'bbc-news'),
@@ -188,6 +194,11 @@ async function enqueueScheduledDiscovery(env: MediaDiscoveryEnv): Promise<number
       loadSource(env.MEDIA_DB, 'communities-against-woodsmoke'),
       loadSource(env.MEDIA_DB, 'ncas'),
       loadSource(env.MEDIA_DB, GLOBAL_ACTION_PLAN_SOURCE_KEY),
+      ...NEWS_INDEX_SOURCE_KEYS.map(key => loadSource(env.MEDIA_DB, key)
+        .catch(() => {
+          console.error(JSON.stringify({ event: 'news_index_source_load_failed', source_key: key }));
+          return null;
+        })),
     ]);
     const messages: DiscoveryMessage[] = [];
     const cooldowns = await publisherRssCooldowns(env.MEDIA_DB);
@@ -243,6 +254,11 @@ async function enqueueScheduledDiscovery(env: MediaDiscoveryEnv): Promise<number
       messages.push({ type: 'source_scan', source_key: GLOBAL_ACTION_PLAN_SOURCE_KEY,
         route_key: GLOBAL_ACTION_PLAN_INDEX_ROUTE_KEY });
     }
+    for (const source of newsIndexes) {
+      if (!source) continue;
+      const routeKey = configuredNewsIndexRoute(source);
+      if (routeKey) messages.push({ type: 'source_scan', source_key: source.source_key, route_key: routeKey });
+    }
     if (messages.length === 0) return 0;
     await env.MEDIA_DISCOVERY_QUEUE.sendBatch(messages.map(body => ({ body })));
     return messages.length;
@@ -284,14 +300,14 @@ export default {
     } catch {
       return json({ error: 'discovery_schedule_failed' }, 503);
     } finally {
-      await Promise.all([scheduleReviews(env), scheduleMetadata(env)]);
+      await Promise.all([scheduleReviews(env), scheduleMetadata(env), scheduleAdmission(env)]);
       // Social recovery must not depend on publisher discovery enqueue succeeding.
       await reconcileSocialQueues(env);
     }
   },
   async scheduled(_controller, env): Promise<void> {
     try { await enqueueScheduledDiscovery(env); }
-    finally { await Promise.all([scheduleReviews(env), scheduleMetadata(env), reconcileSocialQueues(env)]); }
+    finally { await Promise.all([scheduleReviews(env), scheduleMetadata(env), scheduleAdmission(env), reconcileSocialQueues(env)]); }
   },
   async queue(batch, env, ctx?: ExecutionContext): Promise<void> {
     if (batch.queue === 'uk-aq-media-threads') {
@@ -322,6 +338,14 @@ export default {
         await recordQueueFailure(env.MEDIA_DB, 'unsupported_discovery_message', message.id, message.attempts);
         console.error(JSON.stringify({ event: 'unsupported_discovery_message', message_id: message.id }));
         message.retry({ delaySeconds: 300 });
+        continue;
+      }
+      if (parsed.data.type === 'publisher_admission_recheck') {
+        try { await recheckPublisherAdmission(env.MEDIA_DB, parsed.data.hash); message.ack(); }
+        catch {
+          console.warn(JSON.stringify({ event: 'publisher_admission_delivery_failed', attempt: message.attempts }));
+          message.retry({ delaySeconds: 300 });
+        }
         continue;
       }
       if (parsed.data.type === 'article_enrich') {

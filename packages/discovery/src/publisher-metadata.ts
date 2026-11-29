@@ -1,3 +1,4 @@
+import { protectedHeadline, type PublisherRestriction } from './admission-evidence';
 import { HttpError, loadSource, normaliseArticleAuthorForStorage,
   requirePublisherDomainAllowed, type DiscoveredArticle, type Source } from '@uk-aq-media/core';
 import { fetchArticleHeadMetadata, normaliseMetadataText, publisherPublicationDate } from './article-head-metadata';
@@ -56,11 +57,11 @@ export async function resolvePublisherHeadMetadata(article: string | PublisherAr
   source: Publisher & Pick<Source, 'image_policy'>,
   requireAllowedUrl: (url: string) => Promise<void>,
   existing?: { title: string; author: string | null; published_at: string | null;
-    image_url: string | null; display_title?: string | null; fresh?: boolean }) {
+    image_url: string | null; display_title?: string | null; fresh?: boolean; verifyAccess?: boolean }) {
   const metadata = await fetchArticleHeadMetadata(article, source, requireAllowedUrl, {
     enabled: true, needAuthor: !existing?.author, needDate: !existing?.published_at,
     needImage: !existing?.image_url, needHeadline: !existing || Boolean(existing.fresh),
-    expectedTitle: existing?.title,
+    expectedTitle: existing?.title, verifyAccess: existing?.verifyAccess,
   });
   const publisher = verifiedPublisherName(source, metadata.publisher);
   const headlinePublisher = /^(?:discovered-publisher-|manual-)/.test(source.source_key)
@@ -68,7 +69,7 @@ export async function resolvePublisherHeadMetadata(article: string | PublisherAr
   const explicitHeadline = metadata.explicitHeadline;
   const acquired = existing?.title || explicitHeadline || metadata.ogTitle ||
     metadata.twitterTitle || metadata.htmlTitle;
-  const headline = acquired && verifiedPublisherHeadline(acquired, publisher, explicitHeadline,
+  const headline = metadata.restriction ? explicitHeadline ?? metadata.ogTitle ?? metadata.htmlTitle ?? acquired : acquired && verifiedPublisherHeadline(acquired, publisher, explicitHeadline,
     !existing || existing.fresh ? metadata.verifiedHeadline : null);
   const compact = existing?.display_title ? null : [metadata.ogTitle, metadata.twitterTitle]
     .find(candidate => candidate && headline && candidate.length >= 5 &&
@@ -82,8 +83,10 @@ export async function resolvePublisherHeadMetadata(article: string | PublisherAr
     verified_headline: metadata.verifiedHeadline, verified_headline_publisher: headlinePublisher,
     provider_headlines: [metadata.ogTitle, metadata.twitterTitle, metadata.htmlTitle]
       .filter((value): value is string => Boolean(value)),
-    compact_title: compact,
-    author: technicalByline ? null : normaliseArticleAuthorForStorage(author, publisher ?? source.name),
+    publisher_restriction: metadata.restriction,
+    public_article: metadata.publicArticle && !metadata.partialFailure,
+    compact_title: metadata.restriction ? null : compact,
+    author: metadata.restriction || technicalByline ? null : normaliseArticleAuthorForStorage(author, publisher ?? source.name),
     published_at: publisherPublicationDate(metadata.publishedAt),
     image_url: metadata.previewUrl, image_error: metadata.previewError,
     checked_at: metadata.checkedAt, partial_failure: metadata.partialFailure,
@@ -114,6 +117,10 @@ export type PublisherMetadata = {
   verified_headline_publisher?: string | null;
   provider_headlines?: string[];
   partial_failure?: boolean;
+  publisher_restriction?: PublisherRestriction;
+  public_article?: boolean;
+  first_party_listing?: boolean;
+  published_at_conflict?: boolean;
 };
 
 export function publisherRssMetadata(canonicalUrl: string, publisher: string,
@@ -124,6 +131,7 @@ export function publisherRssMetadata(canonicalUrl: string, publisher: string,
   if (!item) return null;
   return {
     publisher, title: normaliseMetadataText(item.title),
+    ...(protectedHeadline(item.title) ? { publisher_restriction: 2 as const } : {}),
     explicit_headline: normaliseMetadataText(item.title), compact_title: null,
     author: normaliseArticleAuthorForStorage(item.author, publisher),
     published_at: publisherPublicationDate(item.published_at), image_url: item.preview_url,
@@ -171,7 +179,9 @@ export async function resolvePublisherMetadata(db: D1Database, articleId: number
       const values = [...new Set(matches.map(item => item[field]).filter(Boolean))];
       return values.length === 1 ? values[0] ?? null : null;
     };
-    return { ...first, author: agree('author'), published_at: agree('published_at'),
+    return { ...first, first_party_listing: true,
+      ...(matches.some(item => item.publisher_restriction) ? { publisher_restriction: 2 as const } : {}),
+      author: agree('author'), published_at: agree('published_at'),
       image_url: image, image_error: image ? null : first.image_error, partial_failure: failed };
   };
 
@@ -184,7 +194,7 @@ export async function resolvePublisherMetadata(db: D1Database, articleId: number
   if (!permitsPublisherHtml(source)) throw new ScanError('article_head_not_permitted');
   try {
     const { recovered, published_at_conflict, ...metadata } = await resolvePublisherHeadMetadata(article, source, allow, existing);
-    if (!recovered && source.source_key === 'families-for-clean-air' && !metadata.published_at &&
+    if (!metadata.publisher_restriction && !recovered && source.source_key === 'families-for-clean-air' && !metadata.published_at &&
         !published_at_conflict && !existing?.published_at && (existing?.title || metadata.title) &&
         !new URL(canonicalUrl).pathname.startsWith('/news/')) {
       // Legacy root permalinks have a separate verified publisher date route.
@@ -198,7 +208,7 @@ export async function resolvePublisherMetadata(db: D1Database, articleId: number
         metadata.partial_failure = true;
       }
     }
-    return metadata;
+    return { ...metadata, published_at_conflict };
   } catch (error) {
     if (source.source_key !== 'sky-news' || !(error instanceof ScanError) ||
         error.code !== 'article_head_http_403') throw error;

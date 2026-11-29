@@ -287,7 +287,8 @@ export async function discoverDsawsp(source: Source, fetcher: typeof fetch = fet
       articles.push({ ...article, canonical_url_hash: await canonicalUrlHash(canonical),
         publisher_resolved_urls: resolvedUrls, title: shared.explicitHeadline ?? metadata.title,
         explicit_publisher_headline: shared.explicitHeadline,
-        author: shared.author, published_at: metadata.publishedAt ?? publisherPublicationDate(shared.publishedAt),
+        publisher_restriction: shared.restriction,
+        author: shared.restriction ? null : shared.author, published_at: metadata.publishedAt ?? publisherPublicationDate(shared.publishedAt),
         categories: metadata.category ? [metadata.category] : [],
         title_context: null, preview_url: metadata.previewUrl, display_title: null,
         display_title_origin: null, preview_metadata_checked_at: new Date().toISOString() });

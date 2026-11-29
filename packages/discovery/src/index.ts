@@ -32,6 +32,9 @@ import {
 } from './global-action-plan';
 import { configuredNcasRouteKeys, discoverNcas, type NcasRouteKey } from './ncas';
 import {
+  configuredNewsIndexRoute, discoverNewsIndex, NEWS_INDEX_SOURCE_KEYS, newsIndexSourceMatches,
+} from './news-index';
+import {
   configuredPublisherRssRouteKeys, discoverPublisherRss, publisherRssArticleAllowed,
 } from './publisher-rss';
 import {
@@ -47,6 +50,13 @@ import {
   publicationAuthorRule,
 } from './persistence';
 
+import { publisherAdmissionEvidence } from './admission-evidence';
+import { ADMISSION_TABLE, admissionOpenSql, articleAdmissions, recordAdmission } from './admission-state';
+import { recheckPublisherAdmission } from './admission-work';
+export { publisherAdmissionEvidence } from './admission-evidence';
+export { admissionApprovalSql, admissionDetails, admissionDiagnostics, admissionOpenSql, articleAdmission, articleAdmissions,
+  loadAdmission, loadArticleAcquisition, recordAdmission } from './admission-state';
+export { recheckPublisherAdmission, schedulePublisherAdmission } from './admission-work';
 import { recordReviewExcerpts } from './review-evidence';
 export { scheduleReviewEvidence, processReviewEvidence } from './review-evidence';
 export {
@@ -64,6 +74,7 @@ export const DiscoveryMessageSchema = z.discriminatedUnion('type', [
     source_key: z.string().min(1).max(100),
     route_key: z.string().min(1).max(100).optional(),
   }).strict(),
+  z.object({ type: z.literal('publisher_admission_recheck'), hash: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
   z.object({ type: z.literal('article_enrich'), article_id: z.number().int().positive() }).strict(),
   z.object({ type: z.literal('article_review_evidence'), article_id: z.number().int().positive(),
     token: z.uuid() }).strict(),
@@ -72,6 +83,7 @@ export const DiscoveryMessageSchema = z.discriminatedUnion('type', [
 ]);
 export type DiscoveryMessage = z.infer<typeof DiscoveryMessageSchema>;
 export { ScanError } from './rss';
+export { configuredNewsIndexRoute, NEWS_INDEX_SOURCE_KEYS, newsIndexSourceMatches } from './news-index';
 export { publisherRssCooldowns, publisherRssDeliveryGate } from './publisher-rss-retry';
 export { parseAqnFeed, AQN_FEED } from './aqn';
 export {
@@ -178,6 +190,7 @@ export function evaluateGuardianArticle(rules: AuthorRule[], routeKey: GuardianR
 }
 
 type ExistingMetadataState = {
+  id: number; title: string; source_key: string;
   canonical_url_hash: string;
   og_image_url: string | null;
   author: string | null;
@@ -210,6 +223,7 @@ async function claimEligibleTitleArticle(db: D1Database, sourceKey: string,
     WHERE canonical_url_hash = ?
       AND source_key = ?
       AND status IN ('pending', 'approved')
+      AND ${admissionOpenSql('media_articles.canonical_url_hash')}
       AND display_title IS NULL
       AND ai_title_suggestion IS NULL
       AND ai_title_suggestion_state IS NULL
@@ -315,16 +329,61 @@ async function generateDisplayTitleSuggestions(db: D1Database, source: Source,
   return displayTitleChanged;
 }
 
+export function publisherDiscoveryRouteConfigured(source: Source, routeKey: string, rules: AuthorRule[]): boolean {
+  if (NEWS_INDEX_SOURCE_KEYS.includes(source.source_key)) return configuredNewsIndexRoute(source) === routeKey;
+  switch (source.source_key) {
+    case 'air-quality-news': return routeKey === 'air-quality-news';
+    case 'the-guardian': return configuredGuardianRouteKeys(source).includes(routeKey as GuardianRouteKey) &&
+      (guardianRouteKind(routeKey as GuardianRouteKey) !== 'author_profile' ||
+        Boolean(guardianProfileRule(rules, routeKey as GuardianRouteKey)));
+    case 'clean-air-fund': return routeKey === CLEAN_AIR_FUND_INDEX_ROUTE_KEY && Boolean(configuredCleanAirFundIndex(source)) ||
+      routeKey === CLEAN_AIR_FUND_RESOURCES_ROUTE_KEY && Boolean(configuredCleanAirFundResources(source));
+    case 'communities-against-woodsmoke': return routeKey === CAWS_INDEX_ROUTE_KEY && Boolean(configuredCawsIndex(source));
+    case 'dsawsp': return Boolean(configuredDsawspIndex(source));
+    case 'ncas': return configuredNcasRouteKeys(source).includes(routeKey as NcasRouteKey);
+    case FAMILIES_FOR_CLEAN_AIR_SOURCE_KEY: return routeKey === FAMILIES_FOR_CLEAN_AIR_INDEX_ROUTE_KEY &&
+      Boolean(configuredFamiliesForCleanAirIndex(source));
+    case GLOBAL_ACTION_PLAN_SOURCE_KEY: return routeKey === GLOBAL_ACTION_PLAN_INDEX_ROUTE_KEY &&
+      Boolean(configuredGlobalActionPlanIndex(source));
+    default: return configuredPublisherRssRouteKeys(source).includes(routeKey);
+  }
+}
+
+export function publisherDiscoveryRules(source: Source, routeKey: string,
+  article: DiscoveredArticle, rules: AuthorRule[]): AuthorRule[] | null {
+  const sourceKey = source.source_key;
+  if (!newsIndexSourceMatches(article.original_url, source) ||
+      !newsIndexSourceMatches(article.canonical_url, source)) return null;
+  if (!publisherRssArticleAllowed(sourceKey, article)) return null;
+  const guardianEvaluation = sourceKey === 'the-guardian' && routeKey
+    ? evaluateGuardianArticle(rules, routeKey as GuardianRouteKey, article) : null;
+  const matchedRules = guardianEvaluation?.matchedRules ?? [];
+  const relevanceTitle = normalisePublisherHeadline(article.title, verifiedPublisherName(source));
+  const publisherRelevant = [
+    'air-quality-news', 'the-guardian', 'mums-for-lungs', 'dsawsp',
+    'communities-against-woodsmoke', 'ncas', 'clean-air-fund',
+    'healthy-air-coalition', 'breathe-london-communities',
+  ].includes(sourceKey) ||
+    mediaDeterministicRelevanceFilter.evaluate({ title: relevanceTitle,
+      canonical_url: article.canonical_url, categories: article.categories }).relevant ||
+    (sourceKey === GLOBAL_ACTION_PLAN_SOURCE_KEY &&
+      hasGlobalActionPlanAirQualityTag(article.categories));
+  return (guardianEvaluation && !guardianEvaluation.accepted) || !publisherRelevant ? null : matchedRules;
+}
+
 async function resolveDiscoveryMetadata(db: D1Database, source: Source, articles: DiscoveredArticle[],
-  existing: Map<string, ExistingMetadataState>): Promise<{
+  existing: Map<string, ExistingMetadataState>, activeHolds: Set<string>, now: string): Promise<{
     blocked: Set<string>; seeds: Parameters<typeof seedArticleMetadataWork>[1];
   }> {
   const blocked = new Set<string>();
   const seeds: Parameters<typeof seedArticleMetadataWork>[1] = [];
   let inline = 0;
+  const dedicatedNewsIndex = NEWS_INDEX_SOURCE_KEYS.includes(source.source_key);
   for (const article of articles) {
     const hash = article.canonical_url_hash;
+    if (activeHolds.has(hash) || publisherAdmissionEvidence(article, true, now).deferred) continue;
     const stored = existing.get(hash);
+    if (dedicatedNewsIndex && stored && stored.source_key !== source.source_key) continue;
     const publisher = verifiedPublisherName(source);
     const acquiredTitle = article.title;
     const cleanTitle = normalisePublisherHeadline(acquiredTitle, publisher, article.explicit_publisher_headline);
@@ -360,6 +419,14 @@ async function resolveDiscoveryMetadata(db: D1Database, source: Source, articles
           display_title: article.display_title, fresh: !stored },
         url => urls.push(url));
       article.publisher = metadata.publisher ?? article.publisher;
+      const observed = publisherAdmissionEvidence({ published_at: metadata.published_at,
+        publisher_restriction: metadata.publisher_restriction }, true, now);
+      if (observed.deferred) {
+        article.publisher_restriction = metadata.publisher_restriction;
+        if (observed.futureAt) article.published_at = observed.date;
+        if (metadata.publisher_restriction && metadata.title) article.title = metadata.title;
+        continue;
+      }
       if (!stored) {
         const explicitHeadline = metadata.explicit_headline ?? article.explicit_publisher_headline;
         article.title = verifiedPublisherHeadline(acquiredTitle,
@@ -513,6 +580,7 @@ export async function runSourceScan(db: D1Database, sourceKey: string, routeKey:
     stage = 'fetch_feed';
     let result: { articles: DiscoveredArticle[]; items_seen: number; items_invalid: number };
     let rules: AuthorRule[] = [];
+    const newsIndexRoute = configuredNewsIndexRoute(source);
     if (sourceKey === 'air-quality-news' && routeKey === undefined) {
       result = await discoverAqn(source, guardedFetcher);
     } else if (sourceKey === 'the-guardian' && routeKey &&
@@ -549,6 +617,8 @@ export async function runSourceScan(db: D1Database, sourceKey: string, routeKey:
     } else if (sourceKey === GLOBAL_ACTION_PLAN_SOURCE_KEY &&
         routeKey === GLOBAL_ACTION_PLAN_INDEX_ROUTE_KEY && configuredGlobalActionPlanIndex(source)) {
       result = await discoverGlobalActionPlan(source, guardedFetcher);
+    } else if (newsIndexRoute && routeKey === newsIndexRoute) {
+      result = await discoverNewsIndex(source, routeKey, guardedFetcher);
     } else if (routeKey && configuredPublisherRssRouteKeys(source).includes(routeKey)) {
       result = await discoverPublisherRss(source, routeKey, guardedFetcher);
     } else {
@@ -576,43 +646,36 @@ export async function runSourceScan(db: D1Database, sourceKey: string, routeKey:
     // At most article, possible-duplicate hold and provider-evidence statements per item remain
     // below D1's batch bound, and their stable order makes an earlier same-batch insert visible.
     for (const article of unique.values()) {
-      if (!publisherRssArticleAllowed(sourceKey, article)) {
-        filtered++;
-        continue;
-      }
       if (blockedHosts.has(publisherHostname(article.canonical_url)) ||
           blockedHosts.has(publisherHostname(article.original_url))) {
         filtered++;
         continue;
       }
-      const guardianEvaluation = sourceKey === 'the-guardian' && routeKey
-        ? evaluateGuardianArticle(rules, routeKey as GuardianRouteKey, article) : null;
-      const matchedRules = guardianEvaluation?.matchedRules ?? [];
-      const relevanceTitle = normalisePublisherHeadline(article.title, verifiedPublisherName(source));
-      const publisherRelevant = [
-        'air-quality-news', 'the-guardian', 'mums-for-lungs', 'dsawsp',
-        'communities-against-woodsmoke', 'ncas', 'clean-air-fund',
-        'healthy-air-coalition', 'breathe-london-communities',
-      ].includes(sourceKey) ||
-        mediaDeterministicRelevanceFilter.evaluate({ title: relevanceTitle,
-          canonical_url: article.canonical_url, categories: article.categories }).relevant ||
-        (sourceKey === GLOBAL_ACTION_PLAN_SOURCE_KEY &&
-          hasGlobalActionPlanAirQualityTag(article.categories));
-      if ((guardianEvaluation && !guardianEvaluation.accepted) || !publisherRelevant) {
-        filtered++;
-        continue;
-      }
+      const matchedRules = publisherDiscoveryRules(source, routeKey ?? sourceKey, article, rules);
+      if (!matchedRules) { filtered++; continue; }
       acceptedArticles.push(article);
       acceptedRules.set(article.canonical_url_hash, matchedRules);
     }
     stage = 'article_metadata';
     const observedHashes = acceptedArticles.map(article => article.canonical_url_hash);
     const existing = new Map(observedHashes.length === 0 ? [] : (await db.prepare(`
-      SELECT canonical_url_hash, og_image_url, author, published_at, image_policy, preview_metadata_checked_at
+      SELECT id, title, source_key, canonical_url_hash, og_image_url, author, published_at, image_policy, preview_metadata_checked_at
       FROM media_articles WHERE canonical_url_hash IN (SELECT value FROM json_each(?))`)
       .bind(JSON.stringify(observedHashes)).all<ExistingMetadataState>()).results
       .map(row => [row.canonical_url_hash, row] as const));
-    const metadata = await resolveDiscoveryMetadata(db, source, acceptedArticles, existing);
+    const activeHoldOwners = new Map(observedHashes.length === 0 ? [] : (await db.prepare(`
+      SELECT canonical_url_hash, source_key FROM ${ADMISSION_TABLE}
+      WHERE canonical_url_hash IN (SELECT value FROM json_each(?)) AND released_at IS NULL`)
+      .bind(JSON.stringify(observedHashes)).all<{ canonical_url_hash: string; source_key: string }>()).results
+      .map(row => [row.canonical_url_hash, row.source_key] as const));
+    const activeHolds = new Set(activeHoldOwners.keys());
+    const occupied = [...existing.values()].filter(row => !activeHolds.has(row.canonical_url_hash) &&
+      publisherAdmissionEvidence(row, true, now).deferred);
+    if (occupied.length) {
+      const legacyHolds = await articleAdmissions(db, occupied.map(row => row.id));
+      for (const row of occupied) if (legacyHolds.get(row.id)) activeHolds.add(row.canonical_url_hash);
+    }
+    const metadata = await resolveDiscoveryMetadata(db, source, acceptedArticles, existing, activeHolds, now);
     filtered += metadata.blocked.size;
     acceptedArticles = acceptedArticles.filter(article => !metadata.blocked.has(article.canonical_url_hash));
     const currentBlocked = await blockedPublisherHosts(db,
@@ -625,6 +688,26 @@ export async function runSourceScan(db: D1Database, sourceKey: string, routeKey:
       return !blocked;
     });
     stage = 'prepare_persistence';
+    const providerKey = newsIndexRoute || ['dsawsp', 'communities-against-woodsmoke', 'ncas', 'clean-air-fund',
+      GLOBAL_ACTION_PLAN_SOURCE_KEY, FAMILIES_FOR_CLEAN_AIR_SOURCE_KEY].includes(sourceKey)
+      ? 'publisher_web_index' : 'publisher_rss';
+    const releaseObservations: DiscoveredArticle[] = [];
+    acceptedArticles = acceptedArticles.filter(article => {
+      const hash = article.canonical_url_hash;
+      const stored = existing.get(hash);
+      const heldBy = activeHoldOwners.get(hash) ?? stored?.source_key;
+      if (newsIndexRoute && activeHolds.has(hash) &&
+          (heldBy !== sourceKey || stored && stored.source_key !== sourceKey)) {
+        // Its existing source still owns acquisition and release.
+        if (stored) statements.push(persistDiscoveryEvidence(db, source, providerKey, newsIndexRoute, article, [], null, now));
+        return false;
+      }
+      const deferred = recordAdmission(db, source, article, providerKey, routeKey ?? sourceKey, true, now);
+      if (deferred) { statements.push(deferred); return false; }
+      if (publisherAdmissionEvidence(article, true, now).deferred) return false;
+      if (activeHolds.has(article.canonical_url_hash)) { releaseObservations.push(article); return false; }
+      return true;
+    });
     const acceptedHashes = acceptedArticles.map(article => article.canonical_url_hash);
     const existingHashes = new Set(existing.keys());
     for (const article of acceptedArticles) {
@@ -641,9 +724,6 @@ export async function runSourceScan(db: D1Database, sourceKey: string, routeKey:
         db, source, article, matchedRules, now, isNewIdentity,
       );
       if (possibleDuplicateHold) statements.push(possibleDuplicateHold);
-      const providerKey = ['dsawsp', 'communities-against-woodsmoke', 'ncas',
-        GLOBAL_ACTION_PLAN_SOURCE_KEY, FAMILIES_FOR_CLEAN_AIR_SOURCE_KEY].includes(sourceKey)
-        ? 'publisher_web_index' : 'publisher_rss';
       statements.push(persistDiscoveryEvidence(db, source, providerKey, routeKey ?? sourceKey,
         article, matchedRules, approvalObservationKey, now));
     }
@@ -657,7 +737,8 @@ export async function runSourceScan(db: D1Database, sourceKey: string, routeKey:
       // atomic persistence batch (rather than trusting earlier filter results).
       return rows.length ? `(${rows.map(article =>
         `(CASE WHEN ${publisherAdmissionSql([article.canonical_url, article.original_url,
-          ...(article.publisher_resolved_urls ?? [])])} THEN 1 ELSE 0 END)`)
+          ...(article.publisher_resolved_urls ?? [])])} AND ${admissionOpenSql(`'${article.canonical_url_hash}'`)}
+          THEN 1 ELSE 0 END)`)
         .join(' + ')})` : '0';
     };
     statements.push(db.prepare(`UPDATE media_discovery_runs SET status = 'succeeded',
@@ -675,6 +756,11 @@ export async function runSourceScan(db: D1Database, sourceKey: string, routeKey:
       statements: statements.length,
     };
     await db.batch(statements);
+    for (const listing of releaseObservations.slice(0, 2)) {
+      try { await recheckPublisherAdmission(db, listing.canonical_url_hash, { listing,
+        provenance: { source_key: sourceKey, provider_key: providerKey, route_key: routeKey ?? sourceKey } }); }
+      catch { console.warn(JSON.stringify({ event: 'publisher_admission_listing_recheck_failed' })); }
+    }
     try { await recordReviewExcerpts(db, sourceKey, acceptedArticles); }
     catch { console.warn(JSON.stringify({ event: 'review_excerpt_unavailable' })); }
     if (enqueueSyndication && acceptedHashes.length) {

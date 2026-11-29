@@ -15,8 +15,11 @@ import {
 } from '@uk-aq-media/core';
 import { directPublishState, facebookEligibility } from './direct-publish-eligibility';
 import {
+  admissionDetails, admissionOpenSql, articleAdmission, loadAdmission, loadArticleAcquisition, publisherAdmissionEvidence,
+  recordAdmission, recheckPublisherAdmission,
   configuredCawsIndex, configuredDsawspIndex, configuredNcasRouteKeys,
   configuredGlobalActionPlanIndex, GLOBAL_ACTION_PLAN_SOURCE_KEY,
+  configuredNewsIndexRoute, NEWS_INDEX_SOURCE_KEYS, newsIndexSourceMatches,
   configuredPublisherRssRouteKeys, hostnamePublisherLabel, metadataEditProtectedSql,
   normaliseMetadataText, normalisePublisherHeadline, publisherPublicationDate, publisherRssMetadata, resolvePublisherMetadata,
   verifiedPublisherName, type PublisherMetadata,
@@ -420,8 +423,10 @@ async function sourceForUrl(db: D1Database, rawUrl: string): Promise<{
         WHEN source_key LIKE 'discovered-publisher-%' THEN 1 ELSE 0 END,
       source_key`)
     .bind(domain, domain).all<SourceRow>();
-  const source = results.find(candidate => {
-    if (!publisherHttpsUrl(rawUrl, candidate)) return false;
+  const dedicated = results.find(candidate => NEWS_INDEX_SOURCE_KEYS.includes(candidate.source_key) &&
+    newsIndexSourceMatches(rawUrl, candidate));
+  const source = dedicated ?? results.find(candidate => {
+    if (!publisherHttpsUrl(rawUrl, candidate) || !newsIndexSourceMatches(rawUrl, candidate)) return false;
     // gov.uk is a shared namespace, not publisher ownership of every council
     // or public body on its own subdomain. Keep those sources independent.
     const candidateDomain = candidate.canonical_domain.toLowerCase().replace(/^www\./, '');
@@ -491,7 +496,7 @@ async function articleDetail(db: D1Database, id: number, env?: MediaAdminEnv): P
     WHERE a.id = ?`).bind(id).first<Record<string, unknown>>();
   if (!article) throw new HttpError(404, 'article_not_found');
   const [events, evidence, bluesky, blueskyCount, facebook, facebookCount,
-    localCopyPermissionEvent, possibleDuplicate] = await Promise.all([
+    localCopyPermissionEvent, possibleDuplicate, admissionHold] = await Promise.all([
     db.prepare(`SELECT id, event_type, actor_type, from_status, to_status, revision,
       created_at, metadata_json FROM media_article_events WHERE article_id = ?
       ORDER BY id DESC LIMIT 25`).bind(id).all(),
@@ -536,6 +541,7 @@ async function articleDetail(db: D1Database, id: number, env?: MediaAdminEnv): P
       JOIN media_articles candidate
         ON candidate.id = possible_duplicate.candidate_article_id
       WHERE possible_duplicate.article_id = ?`).bind(id).first<Record<string, unknown>>(),
+    articleAdmission(db, id),
   ]);
   const blueskyPublications: Array<Record<string, unknown>> = bluesky.results.map(row => ({ ...row,
     status_label: blueskyPublicationStatusLabel(String(row.status), row.last_error_code),
@@ -580,7 +586,7 @@ async function articleDetail(db: D1Database, id: number, env?: MediaAdminEnv): P
   for (const key of ['local_image_source_url', 'local_image_content_sha256',
     'local_image_content_type', 'local_image_byte_size', 'local_image_acquisition_method',
     'local_image_stored_at']) delete articleResponse[key];
-  return json({ article: { ...articleResponse, local_image: {
+  return json({ article: { ...articleResponse, admission_hold: admissionHold, local_image: {
       exists: retainedLocalImage,
       content_type: retainedLocalImage ? article.local_image_content_type : null,
       byte_size: retainedLocalImage ? article.local_image_byte_size : null,
@@ -882,6 +888,13 @@ async function listArticles(db: D1Database, search: URLSearchParams): Promise<Re
       a.ai_title_decided_at, a.publisher, a.author,
       a.published_at, a.discovered_at, a.approved_at, a.updated_at, a.status,
       a.revision, a.approval_method, a.approval_author_rule_key, a.og_image_url,
+      CASE WHEN d.canonical_url_hash IS NOT NULL THEN json_object(
+        'canonical_url_hash', d.canonical_url_hash,
+        'reasons', json(CASE WHEN d.future_at IS NULL THEN '["publisher_restriction"]'
+          WHEN d.restriction = 0 THEN '["future_publication"]'
+          ELSE '["future_publication","publisher_restriction"]' END),
+        'published_at', d.published_at, 'next_recheck_at', d.next_at, 'last_checked_at', d.last_checked_at,
+        'outcome', d.outcome, 'automatic_retries_exhausted', d.outcome = 'exhausted') END AS admission_hold_json,
       a.image_policy, s.image_policy AS source_image_policy,
       CASE WHEN possible_duplicate.article_id IS NOT NULL
           AND possible_duplicate.resolved_at IS NULL
@@ -916,6 +929,8 @@ async function listArticles(db: D1Database, search: URLSearchParams): Promise<Re
     FROM media_articles a JOIN media_sources s ON s.source_key = a.source_key
     LEFT JOIN media_article_possible_duplicates possible_duplicate
       ON possible_duplicate.article_id = a.id
+    LEFT JOIN media_publisher_admission_deferrals d
+      ON d.canonical_url_hash = a.canonical_url_hash AND d.released_at IS NULL
     LEFT JOIN media_article_local_images li ON li.article_id = a.id
     ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
     ORDER BY ${spec.expression} ${spec.direction}, a.id ${spec.direction} LIMIT ?`;
@@ -923,8 +938,9 @@ async function listArticles(db: D1Database, search: URLSearchParams): Promise<Re
   const hasMore = results.length > limit;
   const rows: Array<Record<string, unknown>> = results.slice(0, limit).map(row => {
     const { local_image_source_url: localSourceUrl,
-      local_image_content_sha256: localContentSha256, ...publicRow } = row;
+      local_image_content_sha256: localContentSha256, admission_hold_json: admissionHold, ...publicRow } = row;
     return { ...publicRow,
+      admission_hold: typeof admissionHold === 'string' ? JSON.parse(admissionHold) as unknown : null,
       bluesky_latest_status_label: row.bluesky_latest_status === null ? null
         : blueskyPublicationStatusLabel(String(row.bluesky_latest_status), row.bluesky_latest_error_code),
       admin_preview_image_path: hasPermittedPresentationImage({
@@ -1074,15 +1090,28 @@ async function lookupArticle(request: Request, db: D1Database): Promise<Response
   let metadata: PublisherMetadata | null = null;
   let metadataError: string | null = null;
   const article = { canonical_url: identity.canonicalUrl, original_url: parsed.data.url };
-  try { metadata = await fetchMetadata(db, null, article, source); }
+  const existingHold = admissionDetails(await loadAdmission(db, identity.hash));
+  if (existingHold) return json({ existing: false, can_add: false, can_add_approved: false,
+    admission_hold: existingHold });
+  const targets: string[] = [];
+  try { metadata = await fetchMetadata(db, null, article, source, undefined, url => targets.push(url)); }
   catch (error) {
     if (error instanceof HttpError && error.message.startsWith('publisher_domain_blocked:')) throw error;
     metadataError = error instanceof HttpError ? error.message : 'metadata_unavailable';
   }
+  if (metadata) {
+    const write = recordAdmission(db, source, { ...article, canonical_url_hash: identity.hash,
+      title: metadata.title ?? '', published_at: metadata.published_at, publisher: metadata.publisher ?? undefined,
+      publisher_restriction: metadata.publisher_restriction, publisher_resolved_urls: targets, categories: [],
+    }, 'manual', 'url_lookup', true, new Date().toISOString());
+    if (write) await write.run();
+    const hold = admissionDetails(await loadAdmission(db, identity.hash));
+    if (hold) return json({ existing: false, can_add: false, can_add_approved: false, admission_hold: hold });
+  }
   return json({ existing: false, ...article,
     source: { source_key: source.source_key, name: source.name, canonical_domain: source.canonical_domain,
       known: identity.source !== null, will_create_disabled_definition: identity.source === null },
-    metadata, metadata_error: metadataError, can_add_approved: true });
+    metadata, metadata_error: metadataError, can_add: true, can_add_approved: true });
 }
 
 async function createManualArticle(request: Request, db: D1Database): Promise<Response> {
@@ -1120,6 +1149,14 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
       WHERE ${publisherAdmissionSql([identity.canonicalUrl, parsed.data.url])}`)
       .bind(sourceKey, parsed.data.publisher, identity.domain, now, now));
   }
+  const deferral = recordAdmission(db, source, { canonical_url: identity.canonicalUrl,
+    canonical_url_hash: identity.hash, original_url: parsed.data.url, title: parsed.data.title,
+    published_at: normaliseManualPublishedAt(parsed.data.published_at ?? null),
+    publisher: parsed.data.publisher, categories: [],
+  }, 'manual', 'url_add', false, now);
+  if (deferral) await deferral.run();
+  const held = admissionDetails(await loadAdmission(db, identity.hash));
+  if (held) return json({ error: 'publisher_admission_held', admission_hold: held }, 409);
   const approved = parsed.data.initial_status === 'approved';
   const publisher = cleanText(parsed.data.publisher, 200);
   const author = normaliseArticleAuthorForStorage(cleanText(parsed.data.author, 500),
@@ -1130,12 +1167,13 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
      approval_author_rule_key, og_image_url, image_policy, approved_at, revision,
      mutation_key, created_at, updated_at)
     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 0, ?, ?, ?
-    WHERE ${publisherAdmissionSql([identity.canonicalUrl, parsed.data.url])}`)
+    WHERE ${publisherAdmissionSql([identity.canonicalUrl, parsed.data.url])}
+      AND ${admissionOpenSql('?')}`)
     .bind(sourceKey, identity.canonicalUrl, identity.hash, parsed.data.url,
       cleanText(parsed.data.title, 1000), publisher, author,
       normaliseManualPublishedAt(parsed.data.published_at ?? null), now, now,
       parsed.data.initial_status, source.review_level, approved ? 'manual' : null,
-      preview, source.image_policy, approved ? now : null, eventKey, now, now));
+      preview, source.image_policy, approved ? now : null, eventKey, now, now, identity.hash));
   try { await db.batch(statements); }
   catch (error) {
     const duplicate = await db.prepare('SELECT id FROM media_articles WHERE canonical_url_hash = ?')
@@ -1146,6 +1184,8 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
   const created = await db.prepare('SELECT id FROM media_articles WHERE canonical_url_hash = ?')
     .bind(identity.hash).first<{ id: number }>();
   if (!created) {
+    const hold = admissionDetails(await loadAdmission(db, identity.hash));
+    if (hold) return json({ error: 'publisher_admission_held', admission_hold: hold }, 409);
     await requirePublisherDomainAllowed(db, identity.canonicalUrl);
     throw new HttpError(500, 'manual_article_create_failed');
   }
@@ -1157,13 +1197,14 @@ type MetadataArticle = SourceRow & {
   id: number; canonical_url: string; canonical_url_hash: string; original_url: string;
   title: string; publisher: string; author: string | null; display_title: string | null;
   article_image_policy: SourceRow['image_policy']; og_image_url: string | null;
+  topics_json: string;
   published_at: string | null; status: string; revision: number;
   protected_title: number; protected_author: number; protected_date: number;
 };
 
 async function articleForMetadata(db: D1Database, id: number): Promise<MetadataArticle> {
   const row = await db.prepare(`SELECT a.id, a.canonical_url, a.canonical_url_hash, a.original_url,
-      a.title, a.publisher, a.author, a.display_title, a.og_image_url, a.published_at,
+      a.title, a.publisher, a.author, a.display_title, a.og_image_url, a.published_at, a.topics_json,
       a.status, a.revision, a.image_policy AS article_image_policy,
       ${metadataEditProtectedSql('a.id', 'original-title')} AS protected_title,
       ${metadataEditProtectedSql('a.id', 'author')} AS protected_author,
@@ -1189,6 +1230,16 @@ async function metadataProposals(db: D1Database, row: MetadataArticle, targets: 
       throw new HttpError(409, 'article_head_not_permitted');
     }
     metadata = await fetchMetadata(db, row.id, row, source, undefined, url => targets.push(url));
+    const observed = publisherAdmissionEvidence(metadata, true, metadata.checked_at);
+    const acquisition = observed.deferred ? await loadArticleAcquisition(db, row.id) : null;
+    if (acquisition) {
+      const write = recordAdmission(db, source, { ...row, title: metadata.title ?? row.title,
+        published_at: observed.date ?? row.published_at, categories: JSON.parse(row.topics_json) as string[],
+        publisher_restriction: observed.restriction, publisher_resolved_urls: targets,
+      }, acquisition.provider_key, acquisition.route_key, true, metadata.checked_at,
+      { provider_key: 'admin_metadata', route_key: 'metadata_reload' });
+      if (write) await write.run();
+    }
   } catch (error) {
     if (!(error instanceof HttpError) || !['article_head_not_permitted',
       'metadata_rss_article_not_found'].includes(error.message)) throw error;
@@ -1229,9 +1280,14 @@ async function metadataProposals(db: D1Database, row: MetadataArticle, targets: 
 
 async function previewMetadata(db: D1Database, id: number): Promise<Response> {
   const row = await articleForMetadata(db, id);
+  const hold = await articleAdmission(db, id);
+  if (hold && row.status === 'pending') return json({ article: { id, status: row.status, revision: row.revision },
+    admission_hold: hold, changes: {}, has_useful_change: false });
   const { metadata, changes } = await metadataProposals(db, row, []);
+  const observedHold = admissionDetails(await loadAdmission(db, row.canonical_url_hash));
   return json({ article: { id, title: row.title, publisher: row.publisher,
     status: row.status, revision: row.revision }, metadata, changes,
+    admission_hold: observedHold,
     has_useful_change: Object.values(changes).some(Boolean) });
 }
 
@@ -1265,8 +1321,12 @@ async function applyMetadata(request: Request, db: D1Database, id: number): Prom
     throw new HttpError(409, 'metadata_current_image_changed');
   }
 
+  const activeHold = await articleAdmission(db, id);
+  if (activeHold && row.status === 'pending') return json({ error: 'publisher_admission_held', admission_hold: activeHold }, 409);
   const targets = [row.canonical_url, row.original_url];
   const { metadata, changes } = await metadataProposals(db, row, targets);
+  const observedHold = admissionDetails(await loadAdmission(db, row.canonical_url_hash));
+  if (observedHold && row.status === 'pending') return json({ error: 'publisher_admission_held', admission_hold: observedHold }, 409);
   const selected = <T>(expected?: { current: T; proposed: T },
     actual?: { current: T; proposed: T } | null): T | undefined => {
     if (!expected) return undefined;
@@ -1646,6 +1706,7 @@ function sourceCanEnable(source: SourceRow,
       if (parsed.data.source_key === GLOBAL_ACTION_PLAN_SOURCE_KEY) {
         return configuredGlobalActionPlanIndex(parsed.data);
       }
+      return configuredNewsIndexRoute(parsed.data) !== null;
     }
     return false;
   } catch { return false; }
@@ -1860,6 +1921,16 @@ export async function handleEditorialDashboard(request: Request, env: MediaAdmin
   if (url.pathname === '/admin/articles/selectors') {
     if (request.method !== 'GET') return json({ error: 'method_not_allowed' }, 405);
     return listSelectors(env.MEDIA_DB);
+  }
+  const recheck = /^\/admin\/articles\/admission\/([a-f0-9]{64})\/recheck$/.exec(url.pathname);
+  if (recheck) {
+    if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
+    const hash = recheck[1]!;
+    await recheckPublisherAdmission(env.MEDIA_DB, hash, { operator: true });
+    const row = await loadAdmission(env.MEDIA_DB, hash);
+    if (!row) throw new HttpError(404, 'publisher_admission_not_found');
+    return json({ admission_hold: admissionDetails(row), released: Boolean(row.released_at),
+      article_id: row.held_article_id });
   }
   if (url.pathname === '/admin/articles/lookup') {
     if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);

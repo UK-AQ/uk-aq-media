@@ -19,6 +19,7 @@ export interface DiscoveredArticle {
   display_title_origin: 'publisher' | null;
   preview_metadata_checked_at: string | null;
   publisher?: string;
+  publisher_restriction?: 0 | 1 | 2 | 3;
   explicit_publisher_headline?: string | null;
   review_excerpt?: string | null; // Transient RSS description only.
   publisher_resolved_urls?: string[];

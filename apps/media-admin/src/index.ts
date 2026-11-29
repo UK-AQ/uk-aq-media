@@ -6,7 +6,7 @@ import { wakeNewsEmailOutbox, ArticleStatus, bearerMatches, boundedLimit, HttpEr
   validateFacebookTemplate, requireThreadsEligibility, threadsEligibility,
   loadSource, type Status } from '@uk-aq-media/core';
 import {
-  discoverGuardianPreviewForArticle, GUARDIAN_ROUTES,
+  admissionDiagnostics, admissionApprovalSql, articleAdmission, articleAdmissions, discoverGuardianPreviewForArticle, GUARDIAN_ROUTES,
   type GuardianPreviewCandidate, type GuardianPreviewLookup,
 } from '@uk-aq-media/discovery';
 import {
@@ -865,6 +865,8 @@ async function bulkApprove(request: Request, env: MediaAdminEnv): Promise<Respon
   }
 
   if (!existing) {
+    const holds = await approvalHolds(env.MEDIA_DB, ids);
+    if (holds.length) return json({ error: 'bulk_approval_ineligible', failures: holds }, 409);
     const placeholders = ids.map(() => '?').join(', ');
     const { results } = await env.MEDIA_DB.prepare(`SELECT a.id, a.status, a.og_image_url,
       a.image_policy, s.image_policy AS source_image_policy, a.title, a.publisher, a.canonical_url,
@@ -914,7 +916,7 @@ async function bulkApprove(request: Request, env: MediaAdminEnv): Promise<Respon
       WHERE (SELECT count(*) FROM media_articles a
         JOIN media_sources s ON s.source_key = a.source_key
         WHERE a.id IN (${placeholders}) AND a.status IN ('pending', 'rejected', 'hidden')
-        ${eligibleImages}) = ? ${threadsGuard.sql}
+        AND ${admissionApprovalSql('a.id')} ${eligibleImages}) = ? ${threadsGuard.sql}
       ON CONFLICT(request_key) DO NOTHING`)
       .bind(key, idsJson, Number(requestedBluesky), Number(requestedFacebook), Number(requestedThreads), now, ...ids, ids.length, ...threadsGuard.bindings),
     env.MEDIA_DB.prepare(`UPDATE media_articles SET status = 'approved',
@@ -981,7 +983,11 @@ async function bulkApproveResponse(env: MediaAdminEnv, key: string, ids: number[
   const receipt = await env.MEDIA_DB.prepare(`SELECT article_ids_json, post_to_bluesky,
     post_to_facebook, post_to_threads
     FROM media_admin_bulk_status_requests WHERE request_key = ?`).bind(key).first<BulkRequestRow>();
-  if (!receipt) throw new HttpError(409, 'bulk_approval_state_conflict');
+  if (!receipt) {
+    const holds = await approvalHolds(env.MEDIA_DB, ids);
+    if (holds.length) return json({ error: 'bulk_approval_ineligible', failures: holds }, 409);
+    throw new HttpError(409, 'bulk_approval_state_conflict');
+  }
   if (receipt.article_ids_json !== idsJson ||
       Boolean(receipt.post_to_bluesky) !== requestedBluesky ||
       Boolean(receipt.post_to_facebook) !== requestedFacebook ||
@@ -1224,6 +1230,14 @@ async function publishBulk(request: Request, env: MediaAdminEnv): Promise<Respon
     parsed.data.post_to_facebook === true, parsed.data.post_to_threads === true);
 }
 
+async function approvalHolds(db: D1Database, ids: number[]) {
+  const holds = await articleAdmissions(db, ids);
+  return ids.flatMap(id => {
+    const hold = holds.get(id);
+    return hold ? [{ article_id: id, error: 'publisher_admission_held', admission_hold: hold }] : [];
+  });
+}
+
 async function mutate(request: Request, env: MediaAdminEnv, id: number, action: Action): Promise<Response> {
   const db = env.MEDIA_DB;
   const key = request.headers.get('Idempotency-Key');
@@ -1251,6 +1265,10 @@ async function mutate(request: Request, env: MediaAdminEnv, id: number, action: 
       requestedBluesky, requestedFacebook, requestedThreads);
     if (racedReplay) return statusMutationResponse(env, id, racedReplay, true);
     throw new HttpError(404, 'article_not_found');
+  }
+  if (transition.to === 'approved') {
+    const hold = await articleAdmission(db, id);
+    if (hold) return json({ error: 'publisher_admission_held', admission_hold: hold }, 409);
   }
   const manualReason = manualPublicationReason(action, before.status);
   if ((requestedBluesky || requestedFacebook || requestedThreads) && !manualReason) {
@@ -1290,6 +1308,7 @@ async function mutate(request: Request, env: MediaAdminEnv, id: number, action: 
       (request_key, article_id, action, post_to_bluesky, post_to_facebook, post_to_threads, created_at)
     SELECT ?, ?, ?, ?, ?, ?, ? FROM media_articles
     WHERE id = ? AND status IN (${placeholders})
+      ${transition.to === 'approved' ? `AND ${admissionApprovalSql('media_articles.id')}` : ''}
       AND NOT EXISTS (SELECT 1 FROM media_article_events WHERE event_key = ?) ${threadsGuard.sql}
     ON CONFLICT(request_key) DO NOTHING`)
     .bind(key, id, action, Number(requestedBluesky), Number(requestedFacebook), Number(requestedThreads), now,
@@ -1357,6 +1376,10 @@ async function mutate(request: Request, env: MediaAdminEnv, id: number, action: 
   const receipt = await statusMutationReceipt(db, key, id, action,
     requestedBluesky, requestedFacebook, requestedThreads);
   if (receipt) return statusMutationResponse(env, id, receipt, !changed);
+  if (transition.to === 'approved') {
+    const hold = await articleAdmission(db, id);
+    if (hold) return json({ error: 'publisher_admission_held', admission_hold: hold }, 409);
+  }
   const exists = await db.prepare('SELECT id FROM media_articles WHERE id = ?').bind(id).first();
   throw new HttpError(exists ? 409 : 404, exists ? 'invalid_state_transition' : 'article_not_found');
 }
@@ -1445,7 +1468,10 @@ export default {
       }
       if (url.pathname === '/admin/health') {
         if (request.method !== 'GET') return json({ error: 'method_not_allowed' }, 405);
-        return json(await readMediaHealth(env.MEDIA_DB));
+        const [health, admission] = await Promise.all([
+          readMediaHealth(env.MEDIA_DB), admissionDiagnostics(env.MEDIA_DB),
+        ]);
+        return json({ ...(health as Record<string, unknown>), publisher_admission: admission });
       }
       if (url.pathname === '/admin/ai-usage') {
         if (request.method !== 'GET') return json({ error: 'method_not_allowed' }, 405);
@@ -1495,12 +1521,16 @@ export default {
       if (error instanceof Error && error.message.includes('bluesky_publication_in_progress')) {
         return httpFailure(new HttpError(409, 'publication_in_progress'));
       }
+      if (error instanceof Error && error.message.includes('publisher_admission_held')) {
+        return json({ error: 'publisher_admission_held' }, 409);
+      }
       return httpFailure(error);
     } finally {
       if (authenticated && request.method === 'POST' && ctx) {
         const pathname = new URL(request.url).pathname;
         if (!pathname.startsWith('/admin/syndication') &&
             !pathname.startsWith('/admin/source-domain-blocks') && !pathname.endsWith('/original-title') &&
+            !pathname.startsWith('/admin/articles/admission/') &&
             !/^\/admin\/articles\/[1-9]\d*\/metadata\/preview$/.test(pathname)) {
           ctx.waitUntil(wakeNewsEmailOutbox(env));
         }

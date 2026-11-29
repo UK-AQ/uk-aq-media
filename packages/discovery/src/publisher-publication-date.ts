@@ -16,8 +16,7 @@ export function writtenPublisherPublicationDate(raw: string): string | null {
   const year = dayFirst?.[3] ?? monthFirst?.[3];
   if (!day || !month || !year || year === '0000') return null;
   const date = `${year}-${String(month).padStart(2, '0')}-${day.padStart(2, '0')}`;
-  return ISO_DATE.safeParse(date).success && date <= new Date().toISOString().slice(0, 10)
-    ? date : null;
+  return ISO_DATE.safeParse(date).success ? date : null;
 }
 
 export function publisherPublicationDate(raw: string | null): string | null {

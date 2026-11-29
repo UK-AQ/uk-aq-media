@@ -1,3 +1,4 @@
+import { admissionOpenSql } from './admission-state';
 import { reviewHeadlineClass, publisherAdmissionSql, type DiscoveredArticle } from '@uk-aq-media/core';
 import { countReviewWords, fetchReviewCounts, ReviewScanError } from './review-text';
 
@@ -5,7 +6,7 @@ const permitted = "s.review_text_scan_policy = 'counts_only' AND s.retired_at IS
 const nowSql = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 const dueGuard = `article_id = ? AND due_at <= unixepoch() AND EXISTS (
   SELECT 1 FROM media_articles a WHERE a.id = article_id AND a.status = 'pending'
-    AND a.title = ? AND a.source_key = ?)`;
+    AND a.title = ? AND a.source_key = ? AND ${admissionOpenSql('a.canonical_url_hash')})`;
 
 export async function recordReviewExcerpts(db: D1Database, sourceKey: string, articles: DiscoveredArticle[]) {
   const candidates = articles.filter(article => article.review_excerpt &&
@@ -48,6 +49,7 @@ export async function scheduleReviewEvidence(db: D1Database, queue: Queue) {
     CROSS JOIN media_articles a ON a.id = e.article_id
     CROSS JOIN media_sources s ON s.source_key = a.source_key
     WHERE e.due_at <= unixepoch() AND a.status = 'pending'
+      AND ${admissionOpenSql('a.canonical_url_hash')}
     ORDER BY e.due_at, e.article_id LIMIT 20`).all<{
       article_id: number; attempts: number; title: string; source_key: string; permitted: number;
     }>();
@@ -78,12 +80,15 @@ export async function processReviewEvidence(db: D1Database, id: number, delivery
   // reservation for the scheduler, including when Queue.sendBatch itself failed.
   const claim = crypto.randomUUID();
   const won = await db.prepare(`UPDATE media_article_relevance_evidence SET token = ?
-    WHERE article_id = ? AND token = ? AND status = 'queued' RETURNING article_id`)
+    WHERE article_id = ? AND token = ? AND status = 'queued'
+      AND EXISTS (SELECT 1 FROM media_articles a WHERE a.id = article_id
+        AND ${admissionOpenSql('a.canonical_url_hash')})
+    RETURNING article_id`)
     .bind(claim, id, deliveryToken).first();
   if (!won) return;
   const select = `FROM media_article_relevance_evidence e JOIN media_articles a ON a.id = e.article_id
     JOIN media_sources s USING (source_key) WHERE e.article_id = ? AND e.token = ?
-      AND a.status = 'pending' AND ${permitted}`;
+      AND a.status = 'pending' AND ${permitted} AND ${admissionOpenSql('a.canonical_url_hash')}`;
   const article = await db.prepare(`SELECT a.source_key, s.canonical_domain, a.canonical_url, a.title ${select}`)
     .bind(id, claim).first<{ source_key: string; canonical_domain: string; canonical_url: string; title: string }>();
   try {

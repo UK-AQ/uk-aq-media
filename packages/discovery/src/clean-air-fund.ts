@@ -4,6 +4,7 @@ import {
 } from '@uk-aq-media/core';
 import { parseFragment } from 'parse5';
 import { ScanError } from './rss';
+import { fetchPublisherIndex } from './publisher-index-http';
 
 // Clean Air Fund publishes news and blogs together on its own first-party index.
 // It has no verified RSS endpoint. Only news-item links on this bounded index are eligible.
@@ -13,9 +14,6 @@ export const CLEAN_AIR_FUND_RESOURCES_ROUTE_KEY = 'clean-air-fund-resources';
 export const CLEAN_AIR_FUND_RESOURCES_URL = 'https://www.cleanairfund.org/resources/';
 export const CLEAN_AIR_FUND_MAX_ITEMS = 20;
 const INDEX_MAX_BYTES = 512 * 1024;
-const TIMEOUT_MS = 15_000;
-const MAX_REDIRECTS = 2;
-const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 const MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july',
   'august', 'september', 'october', 'november', 'december'];
 
@@ -330,70 +328,11 @@ function permittedIndexUrl(raw: string, source: Source,
     ? url.href : null;
 }
 
-async function fetchIndex(source: Source, fetcher: typeof fetch,
-  indexUrl = CLEAN_AIR_FUND_INDEX_URL): Promise<{ html: string; url: string }> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
-  try {
-    let requestUrl = indexUrl;
-    let redirects = 0;
-    let response: Response;
-    for (;;) {
-      try {
-        response = await fetcher(requestUrl, { redirect: 'manual', signal: controller.signal,
-          headers: { Accept: 'text/html,application/xhtml+xml',
-            'User-Agent': 'UK-AQ-Media/0.1 (+https://github.com/UK-AQ/uk-aq-media)' } });
-      } catch {
-        throw new ScanError(controller.signal.aborted
-          ? 'clean_air_fund_timeout' : 'clean_air_fund_fetch_failed');
-      }
-      if (!REDIRECTS.has(response.status)) break;
-      const location = response.headers.get('Location')?.trim();
-      await response.body?.cancel();
-      if (!location || redirects >= MAX_REDIRECTS) {
-        throw new ScanError('clean_air_fund_redirect_rejected');
-      }
-      let next: string | null = null;
-      try { next = permittedIndexUrl(new URL(location, requestUrl).href, source, indexUrl); }
-      catch { /* reject */ }
-      if (!next) throw new ScanError('clean_air_fund_redirect_rejected');
-      requestUrl = next;
-      redirects++;
-    }
-    if (!permittedIndexUrl(requestUrl, source, indexUrl)) {
-      await response.body?.cancel();
-      throw new ScanError('clean_air_fund_route_scope_lost');
-    }
-    if (!response.ok || !response.body) {
-      await response.body?.cancel();
-      throw new ScanError(`clean_air_fund_http_${response.status}`);
-    }
-    const contentType = response.headers.get('Content-Type')?.split(';', 1)[0]?.trim().toLowerCase();
-    if (contentType !== 'text/html' && contentType !== 'application/xhtml+xml') {
-      await response.body.cancel();
-      throw new ScanError('clean_air_fund_not_html');
-    }
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
-    let bytes = 0;
-    let html = '';
-    try {
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) return { html: html + decoder.decode(), url: requestUrl };
-        bytes += value.byteLength;
-        if (bytes > INDEX_MAX_BYTES) throw new ScanError('clean_air_fund_html_too_large');
-        html += decoder.decode(value, { stream: true });
-      }
-    } finally {
-      try { await reader.cancel('bounded Clean Air Fund index obtained'); }
-      catch { /* best effort */ }
-    }
-  } catch (error) {
-    if (error instanceof ScanError) throw error;
-    throw new ScanError(controller.signal.aborted
-      ? 'clean_air_fund_timeout' : 'clean_air_fund_read_failed');
-  } finally { clearTimeout(timeout); }
+function fetchIndex(source: Source, fetcher: typeof fetch, indexUrl = CLEAN_AIR_FUND_INDEX_URL) {
+  return fetchPublisherIndex(indexUrl, fetcher, {
+    maxBytes: INDEX_MAX_BYTES, errorPrefix: 'clean_air_fund_',
+    permittedUrl: url => permittedIndexUrl(url, source, indexUrl),
+  });
 }
 
 export async function discoverCleanAirFund(source: Source,

@@ -1,3 +1,5 @@
+import { admissionOpenSql, recordAdmission } from './admission-state';
+import { publisherAdmissionEvidence } from './admission-evidence';
 import {
   indexSyndicationHashes, loadSource, publisherAdmissionSql, reconcileHomepageLatestSix,
   type DiscoveredArticle,
@@ -76,7 +78,9 @@ export async function scheduleArticleMetadata(db: D1Database, queue: Queue<unkno
   configuredLimit?: string | number): Promise<void> {
   const limit = metadataDispatchLimit(configuredLimit);
   const { results } = await db.prepare(`SELECT article_id FROM media_article_metadata_work
-    WHERE next_at <= ? ORDER BY next_at, article_id LIMIT ?`)
+    WHERE next_at <= ? AND (reconcile_pending = 1 OR EXISTS (
+      SELECT 1 FROM media_articles a WHERE a.id = media_article_metadata_work.article_id
+        AND ${admissionOpenSql('a.canonical_url_hash')})) ORDER BY next_at, article_id LIMIT ?`)
     .bind(new Date().toISOString(), limit).all<{ article_id: number }>();
   if (results.length) await queue.sendBatch(results.map(row => ({
     body: { type: 'article_enrich', article_id: row.article_id },
@@ -88,7 +92,7 @@ type Article = {
   original_url: string; image_policy: string; title: string; publisher: string; author: string | null;
   published_at: string | null; og_image_url: string | null; display_title: string | null;
   protection_title: number; protection_author: number; protection_date: number;
-  gdelt_title: string | null;
+  gdelt_title: string | null; topics_json: string;
 };
 
 async function finishReconciliation(db: D1Database, row: Article, token: string,
@@ -122,7 +126,7 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
   };
   const row = await db.prepare(`SELECT a.id, a.revision, a.source_key, a.canonical_url,
     a.canonical_url_hash, a.original_url, a.image_policy, a.title, a.publisher, a.author,
-    a.published_at, a.og_image_url, a.display_title,
+    a.published_at, a.og_image_url, a.display_title, a.topics_json,
     ${metadataEditProtectedSql('a.id', 'original-title')} AS protection_title,
     ${metadataEditProtectedSql('a.id', 'author')} AS protection_author,
     ${metadataEditProtectedSql('a.id', 'published-at')} AS protection_date,
@@ -138,6 +142,19 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
   }
 
   const source = await loadSource(db, row.source_key);
+  const evidenceRow = await db.prepare(`SELECT provider_key, route_key FROM media_article_discovery_evidence
+    WHERE article_id = ? ORDER BY (provider_key LIKE 'publisher_%') DESC, last_seen_at DESC LIMIT 1`)
+    .bind(articleId).first<{ provider_key: string; route_key: string }>();
+  const provider = evidenceRow?.provider_key ?? 'existing';
+  const record = (title: string, publishedAt: string | null, metadata?: PublisherMetadata) =>
+    recordAdmission(db, { source_key: row.source_key, name: row.publisher, canonical_domain: source?.canonical_domain }, {
+      ...row, title, published_at: publishedAt, publisher_restriction: metadata?.publisher_restriction,
+      categories: JSON.parse(row.topics_json) as string[], publisher_resolved_urls: targets,
+    }, provider === 'gdelt' ? 'gdelt' : provider, evidenceRow?.route_key ?? 'existing',
+    Boolean(metadata) || provider.startsWith('publisher_'), at);
+  const targets = [row.canonical_url, row.original_url];
+  const preflight = record(row.title, row.published_at);
+  if (preflight) { await preflight.run(); await finish('partial'); return; }
   // Dynamic GDELT definitions are disabled for discovery by design, but carry
   // an explicit bounded preview capability for persisted promoted articles.
   if (!source || !source.enabled && !source.source_key.startsWith('discovered-publisher-') ||
@@ -153,7 +170,6 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
     await finish('complete');
     return;
   }
-  const targets = [row.canonical_url, row.original_url];
   let metadata: PublisherMetadata;
   try {
     // Recheck both stored URLs and every publisher-visible request target.
@@ -170,6 +186,14 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
     return;
   }
 
+  const observed = publisherAdmissionEvidence({ published_at: metadata.published_at,
+    publisher_restriction: metadata.publisher_restriction }, true, at);
+  if (observed.deferred) {
+    const deferral = record(metadata.title ?? row.title, observed.date ?? row.published_at, metadata);
+    if (deferral) await deferral.run();
+    await finish('partial');
+    return;
+  }
   const rawTitle = row.gdelt_title;
   const matchesPromotion = rawTitle && (normaliseMetadataText(rawTitle) === row.title ||
     normalisePublisherHeadline(rawTitle, metadata.publisher) === row.title);
@@ -206,7 +230,8 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
             OR s.source_key GLOB 'discovered-publisher-*'))
         AND EXISTS (SELECT 1 FROM media_article_metadata_work w WHERE w.article_id = media_articles.id
           AND w.lease_token = ?)
-        AND ${publisherAdmissionSql(targets)} RETURNING id`)
+        AND ${publisherAdmissionSql(targets)} AND ${admissionOpenSql('media_articles.canonical_url_hash')}
+        RETURNING id`)
       .bind(title, publisher, author, publishedAt, image, compact, compact, image, at, at,
         row.id, row.revision, row.source_key, row.title, row.publisher, row.author, row.published_at,
         row.og_image_url, row.display_title, source.name, source.canonical_domain, token),
