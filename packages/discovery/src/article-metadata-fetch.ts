@@ -63,7 +63,7 @@ async function cancelBody(response: Response): Promise<void> {
 
 export async function fetchPublisherArticleMetadata<T>(target: PublisherArticleMetadataTarget,
   source: PublisherDomain, read: (response: Response, url: string, signal: AbortSignal,
-    recovered: boolean) => Promise<T>, options: FetchOptions = {}): Promise<T> {
+    recovered: boolean, requestedUrl: string) => Promise<T>, options: FetchOptions = {}): Promise<T> {
   const canonical = publisherRequestUrl(target.canonical_url, source);
   if (!canonical) throw new ScanError('invalid_article_head_url');
   const original = target.original_url && equivalentHttpsUrl(target.original_url, target.canonical_url, source);
@@ -73,6 +73,7 @@ export async function fetchPublisherArticleMetadata<T>(target: PublisherArticleM
   const signal = controller.signal;
   const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
   let requestUrl = original || canonical;
+  let requestedUrl = requestUrl;
   let redirects = 0;
   let recovery: { from_host: string; https_host: string; attempted: boolean } | undefined;
   let rejectedRedirect: string | undefined;
@@ -87,6 +88,7 @@ export async function fetchPublisherArticleMetadata<T>(target: PublisherArticleM
         if (domainBlocked(error)) {
           if (redirects === 0 && !recovery && requestUrl !== canonical) {
             requestUrl = canonical;
+            requestedUrl = canonical;
             continue;
           }
           if (redirects > 0 && !recovery) console.info('article_metadata_redirect', {
@@ -116,7 +118,7 @@ export async function fetchPublisherArticleMetadata<T>(target: PublisherArticleM
           await cancelBody(response);
           throw new ScanError('article_head_not_html');
         }
-        const result = await read(response, requestUrl, signal, Boolean(recovery));
+        const result = await read(response, requestUrl, signal, Boolean(recovery), requestedUrl);
         if (recovery) console.info('article_metadata_redirect', {
           code: 'article_head_redirect_not_permitted', reason: rejectedRedirect,
           from_host: recovery.from_host, https_host: recovery.https_host,

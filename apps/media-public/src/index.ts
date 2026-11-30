@@ -1,5 +1,5 @@
 import { allTopicsPredicate, selectedTopicSlugs, boundedLimit, fetchRemotePreviewImage, guardianRemotePreviewUrl, publicSyndicationVisibilitySql, homepageLatestSixSnapshot, homepageLatestSixState, HttpError, httpFailure, json, meaningfulSearchTerms, MAX_SEARCH_QUERY_CHARACTERS, reconcileHomepageLatestSix, remotePreviewUrl, currentLocalImageVersion, permittedStoredImageUrl, publicPreviewImageUrl,
-  type PublicArticle } from '@uk-aq-media/core';
+  isCnaImageCdnUrl, requirePublisherDomainAllowed, type PublicArticle } from '@uk-aq-media/core';
 import { imageCacheVersion, versionedArticleImageUrl } from './image-cache-version';
 import { handleResearchPublic } from './research';
 
@@ -317,6 +317,7 @@ async function articleImage(request: Request, env: MediaPublicEnv,
     ? guardianRemotePreviewUrl(row.og_image_url)
     : remotePreviewUrl(row.og_image_url, row);
   if (!publisherUrl || !row.og_image_url) throw new HttpError(404, 'image_not_found');
+  if (isCnaImageCdnUrl(publisherUrl)) await requirePublisherDomainAllowed(env.MEDIA_DB, publisherUrl);
 
   const expectedVersion = await imageCacheVersion(row.og_image_url);
   const suppliedVersion = requestUrl.searchParams.get('v');
@@ -339,7 +340,8 @@ async function articleImage(request: Request, env: MediaPublicEnv,
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), IMAGE_TIMEOUT_MS);
   try {
-    const imageFetch = await fetchRemotePreviewImage(publisherUrl, row, controller.signal);
+    const imageFetch = await fetchRemotePreviewImage(publisherUrl, row, controller.signal, fetch,
+      url => requirePublisherDomainAllowed(env.MEDIA_DB, url));
     if (!imageFetch.response) {
       throw new HttpError(imageFetch.failure === 'timeout' ? 504 : 502,
         imageFetch.failure === 'timeout' ? 'image_upstream_timeout'

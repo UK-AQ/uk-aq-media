@@ -238,7 +238,8 @@ export async function loadThumbnail(env: MediaDiscoveryEnv,
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10_000);
   try {
-    const fetched = await fetchRemotePreviewImage(article.og_image_url, article, controller.signal);
+    const fetched = await fetchRemotePreviewImage(article.og_image_url, article, controller.signal, fetch,
+      url => requirePublisherDomainAllowed(env.MEDIA_DB, url));
     const diagnostic = thumbnailFetchDiagnostic(fetched.failure,
       fetched.response && !fetched.response.ok ? fetched.response.status : null);
     if (diagnostic) {

@@ -1,7 +1,8 @@
 import { protectedHeadline, type PublisherRestriction } from './admission-evidence';
-import { HttpError, loadSource, normaliseArticleAuthorForStorage,
+import { HttpError, loadSource, normaliseArticleAuthorForStorage, permitsImageMetadata,
   requirePublisherDomainAllowed, type DiscoveredArticle, type Source } from '@uk-aq-media/core';
-import { fetchArticleHeadMetadata, normaliseMetadataText, publisherPublicationDate } from './article-head-metadata';
+import { fetchArticleHeadMetadata, normaliseMetadataText, publisherPublicationDate,
+  type MetadataIdentityDiagnostic } from './article-head-metadata';
 import type { PublisherArticleMetadataTarget } from './article-metadata-fetch';
 import { configuredPublisherRssRouteKeys, discoverPublisherRss } from './publisher-rss';
 import { ScanError } from './rss';
@@ -49,7 +50,7 @@ export function verifiedPublisherHeadline(title: string, publisher: string | nul
 }
 
 export function permitsPublisherHtml(source: Pick<Source, 'source_key' | 'image_policy'>): boolean {
-  return source.image_policy === 'remote_preview' &&
+  return permitsImageMetadata(source.image_policy) &&
     !['the-guardian', 'openaq', 'global-action-plan'].includes(source.source_key);
 }
 
@@ -61,7 +62,7 @@ export async function resolvePublisherHeadMetadata(article: string | PublisherAr
   const metadata = await fetchArticleHeadMetadata(article, source, requireAllowedUrl, {
     enabled: true, needAuthor: !existing?.author, needDate: !existing?.published_at,
     needImage: !existing?.image_url, needHeadline: !existing || Boolean(existing.fresh),
-    expectedTitle: existing?.title, verifyAccess: existing?.verifyAccess,
+    expectedTitle: existing?.title, verifyAccess: existing?.verifyAccess, allowLocalCopyMetadata: true,
   });
   const publisher = verifiedPublisherName(source, metadata.publisher);
   const headlinePublisher = /^(?:discovered-publisher-|manual-)/.test(source.source_key)
@@ -91,6 +92,7 @@ export async function resolvePublisherHeadMetadata(article: string | PublisherAr
     image_url: metadata.previewUrl, image_error: metadata.previewError,
     checked_at: metadata.checkedAt, partial_failure: metadata.partialFailure,
     recovered: metadata.recovered, published_at_conflict: metadata.publishedAtConflict,
+    identity_diagnostic: metadata.identityDiagnostic,
   };
 }
 
@@ -121,6 +123,7 @@ export type PublisherMetadata = {
   public_article?: boolean;
   first_party_listing?: boolean;
   published_at_conflict?: boolean;
+  identity_diagnostic?: MetadataIdentityDiagnostic;
 };
 
 export function publisherRssMetadata(canonicalUrl: string, publisher: string,
@@ -151,8 +154,7 @@ export async function resolvePublisherMetadata(db: D1Database, articleId: number
   };
   const rss = async (routes: string[], key: string): Promise<PublisherMetadata | null> => {
     const configured = await loadSource(db, key);
-    if (!configured?.enabled || configured.image_policy !== 'remote_preview' ||
-        source.image_policy !== 'remote_preview') return null;
+    if (!configured?.enabled || !permitsImageMetadata(configured.image_policy, source.image_policy)) return null;
     const matches: PublisherMetadata[] = [];
     let failed = false;
     for (const route of routes) {
@@ -160,7 +162,7 @@ export async function resolvePublisherMetadata(db: D1Database, articleId: number
         const { articles } = await discoverPublisherRss(configured, route, async (input, init) => {
           await allow(String(input));
           return fetch(input, init);
-        });
+        }, true);
         const metadata = publisherRssMetadata(canonicalUrl, source.name, articles, new Date().toISOString());
         if (!metadata) continue;
         matches.push(metadata);
@@ -195,6 +197,7 @@ export async function resolvePublisherMetadata(db: D1Database, articleId: number
   try {
     const { recovered, published_at_conflict, ...metadata } = await resolvePublisherHeadMetadata(article, source, allow, existing);
     if (!metadata.publisher_restriction && !recovered && source.source_key === 'families-for-clean-air' && !metadata.published_at &&
+        (!metadata.identity_diagnostic || metadata.identity_diagnostic === 'metadata_identity_slash_verified') &&
         !published_at_conflict && !existing?.published_at && (existing?.title || metadata.title) &&
         !new URL(canonicalUrl).pathname.startsWith('/news/')) {
       // Legacy root permalinks have a separate verified publisher date route.
@@ -214,7 +217,7 @@ export async function resolvePublisherMetadata(db: D1Database, articleId: number
         error.code !== 'article_head_http_403') throw error;
     const configured = await loadSource(db, 'sky-news');
     if (!configured?.enabled) throw error;
-    const routes = configuredPublisherRssRouteKeys(configured);
+    const routes = configuredPublisherRssRouteKeys(configured, true);
     const observed = articleId === null ? [] : (await db.prepare(`SELECT route_key
       FROM media_article_discovery_evidence WHERE article_id = ? AND source_key = 'sky-news'
         AND provider_key = 'publisher_rss' ORDER BY last_seen_at DESC LIMIT 4`)

@@ -1,10 +1,10 @@
 import {
-  canonicalizeUrl, canonicalUrlHash, guardianRemotePreviewUrl, publisherHttpsUrl,
+  canonicalizeUrl, canonicalUrlHash, guardianRemotePreviewUrl, HttpError, publisherHttpsUrl,
   type AuthorRule, type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import {
   parseRssItems, readRssFeed, ScanError,
-  type RssPreviewCandidate, type RssPreviewCandidateKind,
+  type ParsedRssItem, type RssPreviewCandidate, type RssPreviewCandidateKind,
 } from './rss';
 
 export type GuardianPreviewCandidate = {
@@ -43,6 +43,13 @@ export type GuardianRouteFeed = {
   route_key: GuardianRouteKey;
   xml: string;
   max_items: number;
+};
+
+export type GuardianRssRecovery = GuardianPreviewLookup & {
+  route_key: GuardianRouteKey | null;
+  routes_checked: GuardianRouteKey[];
+  routes_unavailable: GuardianRouteKey[];
+  reason: string | null;
 };
 
 const guardianCandidateKindPriority: Record<RssPreviewCandidateKind, number> = {
@@ -130,6 +137,7 @@ export const GUARDIAN_ROUTES = [
 
 export type GuardianRouteKey = typeof GUARDIAN_ROUTES[number]['route_key'];
 export type GuardianRouteKind = typeof GUARDIAN_ROUTES[number]['kind'];
+export const GUARDIAN_RSS_HOST = 'https://www.theguardian.com';
 
 export function guardianRouteKind(routeKey: GuardianRouteKey): GuardianRouteKind | null {
   return GUARDIAN_ROUTES.find(route => route.route_key === routeKey)?.kind ?? null;
@@ -215,6 +223,17 @@ function orderedRouteKeys(keys: Iterable<GuardianRouteKey>): GuardianRouteKey[] 
 
 export function guardianRssImageViewFromFeeds(source: Source,
   feeds: GuardianRouteFeed[]): GuardianRssImageView {
+  return guardianRssImageView(source, feeds.map(parseGuardianImageFeed));
+}
+
+type GuardianImageFeed = { route_key: GuardianRouteKey; items: ParsedRssItem[] };
+
+function parseGuardianImageFeed(feed: GuardianRouteFeed): GuardianImageFeed {
+  const { items } = parseRssItems(feed.xml, feed.max_items, { allow_untyped_image_media_content: true });
+  return { route_key: feed.route_key, items };
+}
+
+function guardianRssImageView(source: Source, feeds: GuardianImageFeed[]): GuardianRssImageView {
   const feedKeys = new Set(feeds.map(feed => feed.route_key));
   if (feedKeys.size !== feeds.length) throw new ScanError('duplicate_guardian_route_feed');
   const builders = new Map<string, MutableGuardianRssArticleEvidence>();
@@ -223,11 +242,8 @@ export function guardianRssImageViewFromFeeds(source: Source,
     (guardianRouteOrder.get(left.route_key) ?? Number.MAX_SAFE_INTEGER) -
     (guardianRouteOrder.get(right.route_key) ?? Number.MAX_SAFE_INTEGER));
   for (const feed of orderedFeeds) {
-    const parsed = parseRssItems(feed.xml, feed.max_items, {
-      allow_untyped_image_media_content: true,
-    });
-    articleObservations += parsed.items.length;
-    for (const item of parsed.items) {
+    articleObservations += feed.items.length;
+    for (const item of feed.items) {
       const publisherUrl = publisherHttpsUrl(item.raw_url, source.canonical_domain);
       if (!publisherUrl) continue;
       let canonicalUrl: string;
@@ -304,6 +320,68 @@ export async function discoverGuardianCurrentRssImageView(
     return { route_key: routeKey, ...feed };
   }));
   return guardianRssImageViewFromFeeds(source, feeds);
+}
+
+export async function storedGuardianRssRoutes(db: D1Database, articleId: number,
+  configured: GuardianRouteKey[]): Promise<GuardianRouteKey[]> {
+  const { results } = await db.prepare(`SELECT route_key FROM media_article_discovery_evidence
+    WHERE article_id = ? AND source_key = 'the-guardian' AND provider_key = 'publisher_rss'
+    ORDER BY last_seen_at DESC, route_key LIMIT 11`).bind(articleId).all<{ route_key: string }>();
+  return results.map(row => configured.find(key => key === row.route_key))
+    .filter((key): key is GuardianRouteKey => key !== undefined);
+}
+
+export async function recoverGuardianRssImage(source: Source, canonicalUrl: string,
+  currentImageUrl: string | null, preferredRoute: string | null,
+  fetcher: typeof fetch = fetch): Promise<GuardianRssRecovery> {
+  const configured = configuredGuardianRouteKeys(source);
+  if (!source.enabled || !configured.length) throw new ScanError('guardian_route_config_mismatch');
+  const preferred = configured.find(route => route === preferredRoute);
+  if (preferredRoute && !preferred) throw new HttpError(400, 'invalid_guardian_route_key');
+  // Share one deadline across feed batches, leaving time for the caller's D1 checks.
+  const deadline = AbortSignal.timeout(22_000);
+  const boundedFetch: typeof fetch = (input, init) =>
+    fetcher(input, { ...init, signal: init?.signal ? AbortSignal.any([deadline, init.signal]) : deadline });
+  const routesUnavailable: GuardianRouteKey[] = [];
+  const feeds: GuardianImageFeed[] = [];
+  const read = async (route: GuardianRouteKey): Promise<GuardianImageFeed | null> => {
+    if (deadline.aborted) return null;
+    try { return parseGuardianImageFeed({ route_key: route, ...await configuredGuardianFeed(source, route, boundedFetch) }); }
+    catch { return null; }
+  };
+  if (preferred) {
+    const feed = await read(preferred);
+    if (feed) {
+      const match = guardianRssImageView(source, [feed]).articles.get(canonicalUrl);
+      if (match?.proposed) return { article_found: true, proposed: match.proposed,
+        current: match.candidates.find(candidate => candidate.url === currentImageUrl) ?? null,
+        route_key: preferred, routes_checked: [preferred], routes_unavailable: [], reason: null };
+      feeds.push(feed);
+    } else {
+      routesUnavailable.push(preferred);
+    }
+  }
+
+  const remaining = configured.filter(route => route !== preferred);
+  for (let i = 0; i < remaining.length; i += 4) {
+    const routes = remaining.slice(i, i + 4);
+    const batch = await Promise.all(routes.map(read));
+    for (const [index, feed] of batch.entries()) {
+      if (feed) feeds.push(feed);
+      else routesUnavailable.push(routes[index]!);
+    }
+  }
+  const view = guardianRssImageView(source, feeds);
+  const evidence = view.articles.get(canonicalUrl);
+  const proposed = evidence?.proposed ?? null;
+  const candidate = evidence?.candidates.find(item => item.url === proposed?.url);
+  const reason = evidence?.ambiguous_proposal ? 'guardian_rss_image_ambiguous'
+    : routesUnavailable.length ? 'guardian_rss_recovery_incomplete'
+    : evidence ? proposed ? null : 'guardian_rss_image_missing'
+    : 'guardian_article_not_in_current_rss_window';
+  return { article_found: Boolean(evidence), proposed, route_key: candidate?.route_keys[0] ?? null,
+    current: evidence?.candidates.find(item => item.url === currentImageUrl) ?? null,
+    routes_checked: view.routes_fetched, routes_unavailable: routesUnavailable, reason };
 }
 
 export async function guardianPreviewForArticleFromFeed(xml: string, source: Source,

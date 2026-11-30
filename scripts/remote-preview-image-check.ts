@@ -55,6 +55,25 @@ async function redirectFailure(location: string): Promise<void> {
 }
 
 assert.equal(remotePreviewUrl(initialUrl, openaq), initialUrl);
+const cna = { source_key: 'manual-cna', canonical_domain: 'channelnewsasia.com' };
+const cnaImage = 'https://dam.mediacorp.sg/image/upload/s--4PZhsJkb--/c_crop,h_900,w_1600,x_0,y_127/c_fill,g_auto,h_676,w_1200/fl_relative,g_south_east,l_mediacorp:cna:watermark:2023-11:afp_watermark_14112023,w_0.1/f_auto,q_auto/v1/mediacorp/cna/image/2025/01/31/000_36wt237.jpg?itok=uN5QoZ3c';
+assert.equal(remotePreviewUrl(cnaImage, cna), cnaImage);
+assert.equal(remotePreviewUrl(cnaImage, unrelatedDynamicSource), null);
+for (const rejected of [
+  cnaImage.replace('dam.mediacorp.sg', 'media.dam.mediacorp.sg'),
+  cnaImage.replace('dam.mediacorp.sg', 'dam.mediacorp.sg:443'),
+  cnaImage.replace('/image/upload/', '/video/upload/'),
+  cnaImage.replace('/mediacorp/cna/image/', '/mediacorp/other/image/'),
+  cnaImage.replace(/\/2025\/.*$/, '/'),
+  cnaImage.replace('/mediacorp/cna/', '/mediacorp%2fcna/'),
+  cnaImage.replace('/2025/', '/%2e%2e/image/2025/'),
+]) assert.equal(remotePreviewUrl(rejected, cna), null, rejected);
+const cnaInitial = 'https://www.channelnewsasia.com/photo.jpg';
+const cnaRequests: string[] = [];
+const cnaRedirect = await fetchRemotePreviewImage(cnaInitial, cna, new AbortController().signal,
+  sequentialFetcher([redirectResponse(cnaImage.replace('/v1/', '/v1/temp/%2e%2e/'))], cnaRequests));
+assert.equal(cnaRedirect.failure, 'redirect');
+assert.deepEqual(cnaRequests, [cnaInitial]);
 assert.equal(remotePreviewUrl(resolvedUrl, openaq), resolvedUrl);
 assert.equal(remotePreviewUrl(cambridgeImageUrl, cambridgeNews), cambridgeImageUrl);
 assert.equal(remotePreviewUrl(

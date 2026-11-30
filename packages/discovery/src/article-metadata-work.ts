@@ -1,8 +1,8 @@
-import { admissionOpenSql, recordAdmission } from './admission-state';
+import { admissionOpenSql, loadArticleAcquisition, recordAdmission } from './admission-state';
 import { publisherAdmissionEvidence } from './admission-evidence';
 import {
-  indexSyndicationHashes, loadSource, publisherAdmissionSql, reconcileHomepageLatestSix,
-  type DiscoveredArticle,
+  indexSyndicationHashes, loadSource, permitsImageMetadata, publisherAdmissionSql,
+  reconcileHomepageLatestSix, requirePublisherDomainAllowed, type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import { normaliseMetadataText } from './article-head-metadata';
 import {
@@ -10,6 +10,8 @@ import {
   publisherMetadataFailure, resolvePublisherMetadata, type PublisherMetadata,
   verifiedPublisherHeadline,
 } from './publisher-metadata';
+import { configuredGuardianRouteKeys, GUARDIAN_RSS_HOST, recoverGuardianRssImage,
+  storedGuardianRssRoutes, type GuardianRouteKey } from './guardian';
 
 export type MetadataOutcome = 'complete' | 'partial' | 'unavailable' | 'disallowed' | 'transient';
 type WorkSeed = {
@@ -17,6 +19,7 @@ type WorkSeed = {
   status: 'pending' | MetadataOutcome;
   fresh?: boolean;
   force?: boolean;
+  mutationKey?: string;
 };
 
 export const metadataEditProtectedSql = (articleId: string,
@@ -68,10 +71,22 @@ export function seedArticleMetadataWork(db: D1Database, rows: WorkSeed[], now: s
     FROM json_each(?) seed JOIN media_articles a ON a.canonical_url_hash = json_extract(seed.value, '$.hash')
     WHERE (a.author IS NULL OR a.published_at IS NULL OR a.og_image_url IS NULL
       OR json_extract(seed.value, '$.force') = 1 OR json_extract(seed.value, '$.fresh') = 1)
+      AND (json_extract(seed.value, '$.mutationKey') IS NULL
+        OR a.mutation_key = json_extract(seed.value, '$.mutationKey'))
       AND (? = 0 OR EXISTS (SELECT 1 FROM media_article_discovery_evidence e
         WHERE e.article_id = a.id AND e.provider_key = 'gdelt'))
     ON CONFLICT(article_id) DO NOTHING`)
     .bind(now, nextRetry(1, Date.parse(now)), now, now, JSON.stringify(rows), Number(publishedByGdelt));
+}
+
+export function metadataWorkSourceEligible(source: Pick<Source,
+  'source_key' | 'enabled' | 'discovery_method' | 'publication_policy' | 'image_policy'>,
+  articlePolicy: string): boolean {
+  if (!permitsImageMetadata(source.image_policy, articlePolicy)) return false;
+  const enabledOrDeferred = source.enabled || source.discovery_method === 'deferred' &&
+    source.publication_policy === 'manual';
+  if (source.source_key === 'the-guardian') return source.enabled && source.image_policy === 'remote_preview';
+  return enabledOrDeferred && (permitsPublisherHtml(source) || source.source_key === 'openaq');
 }
 
 export async function scheduleArticleMetadata(db: D1Database, queue: Queue<unknown>,
@@ -92,7 +107,7 @@ type Article = {
   original_url: string; image_policy: string; title: string; publisher: string; author: string | null;
   published_at: string | null; og_image_url: string | null; display_title: string | null;
   protection_title: number; protection_author: number; protection_date: number;
-  gdelt_title: string | null; topics_json: string;
+  gdelt_title: string | null; topics_json: string; source_updated_at: string | null;
 };
 
 async function finishReconciliation(db: D1Database, row: Article, token: string,
@@ -112,7 +127,9 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
   const claimed = await db.prepare(`UPDATE media_article_metadata_work
     SET lease_token = ?, next_at = ?,
       attempts = attempts + (reconcile_pending = 0)
-    WHERE article_id = ? AND next_at <= ?
+    WHERE article_id = ? AND next_at <= ? AND (reconcile_pending = 1 OR EXISTS (
+      SELECT 1 FROM media_articles a WHERE a.id = media_article_metadata_work.article_id
+        AND ${admissionOpenSql('a.canonical_url_hash')}))
     RETURNING status, attempts, normalise_new_title, reconcile_pending, checked_at`)
     .bind(token, new Date(now + LEASE_MS).toISOString(), articleId, at)
     .first<{ status: MetadataOutcome | 'pending'; attempts: number; normalise_new_title: number;
@@ -130,6 +147,7 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
     ${metadataEditProtectedSql('a.id', 'original-title')} AS protection_title,
     ${metadataEditProtectedSql('a.id', 'author')} AS protection_author,
     ${metadataEditProtectedSql('a.id', 'published-at')} AS protection_date,
+    (SELECT s.updated_at FROM media_sources s WHERE s.source_key = a.source_key) AS source_updated_at,
     CASE WHEN ? THEN (SELECT c.title FROM media_gdelt_candidates c
       WHERE c.canonical_url_hash = a.canonical_url_hash) END AS gdelt_title
     FROM media_articles a WHERE a.id = ?`).bind(claimed.normalise_new_title, articleId).first<Article>();
@@ -142,28 +160,26 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
   }
 
   const source = await loadSource(db, row.source_key);
-  const evidenceRow = await db.prepare(`SELECT provider_key, route_key FROM media_article_discovery_evidence
-    WHERE article_id = ? ORDER BY (provider_key LIKE 'publisher_%') DESC, last_seen_at DESC LIMIT 1`)
-    .bind(articleId).first<{ provider_key: string; route_key: string }>();
-  const provider = evidenceRow?.provider_key ?? 'existing';
+  const acquisition = await loadArticleAcquisition(db, articleId);
+  const provider = acquisition?.provider_key ?? 'existing';
   const record = (title: string, publishedAt: string | null, metadata?: PublisherMetadata) =>
     recordAdmission(db, { source_key: row.source_key, name: row.publisher, canonical_domain: source?.canonical_domain }, {
       ...row, title, published_at: publishedAt, publisher_restriction: metadata?.publisher_restriction,
       categories: JSON.parse(row.topics_json) as string[], publisher_resolved_urls: targets,
-    }, provider === 'gdelt' ? 'gdelt' : provider, evidenceRow?.route_key ?? 'existing',
-    Boolean(metadata) || provider.startsWith('publisher_'), at);
+    }, provider, acquisition?.route_key ?? 'existing',
+    Boolean(metadata) || provider.startsWith('publisher_'), at,
+    { provider_key: 'metadata_work', route_key: 'article_enrich' });
   const targets = [row.canonical_url, row.original_url];
   const preflight = record(row.title, row.published_at);
   if (preflight) { await preflight.run(); await finish('partial'); return; }
-  // Dynamic GDELT definitions are disabled for discovery by design, but carry
-  // an explicit bounded preview capability for persisted promoted articles.
-  if (!source || !source.enabled && !source.source_key.startsWith('discovered-publisher-') ||
-      row.image_policy !== 'remote_preview' || source.image_policy !== 'remote_preview' ||
-      !permitsPublisherHtml(source) && source.source_key !== 'openaq') {
+  if (!source || !metadataWorkSourceEligible(source, row.image_policy)) {
     await finish('disallowed');
     return;
   }
-  const allowNewTitle = Boolean(claimed.normalise_new_title && !row.protection_title);
+  const guardian = source.source_key === 'the-guardian';
+  const manual = provider === 'manual';
+  const allowNewTitle = !guardian && !manual && Boolean(claimed.normalise_new_title && !row.protection_title);
+  if (guardian && row.og_image_url) { await finish('complete'); return; }
   const needsPublisher = hostnamePublisherLabel(row.publisher) || !row.publisher.trim();
   if (!allowNewTitle && !needsPublisher && (row.author || row.protection_author) &&
       (row.published_at || row.protection_date) && row.og_image_url) {
@@ -171,15 +187,39 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
     return;
   }
   let metadata: PublisherMetadata;
+  let guardianRoute: GuardianRouteKey | null = null;
   try {
     // Recheck both stored URLs and every publisher-visible request target.
     const original = await db.prepare(`SELECT ${publisherAdmissionSql(targets)} AS allowed`)
       .first<{ allowed: number }>();
     if (!original?.allowed) { await finish('disallowed'); return; }
-    metadata = await resolvePublisherMetadata(db, row.id, row, source, {
-      title: row.title, author: row.author, published_at: row.published_at,
-      image_url: row.og_image_url, display_title: row.display_title, fresh: allowNewTitle,
-    }, url => targets.push(url));
+    if (guardian) {
+      const configured = configuredGuardianRouteKeys(source);
+      if (!configured.length) {
+        console.info('guardian_metadata_work', { article_id: articleId, reason: 'guardian_route_config_mismatch' });
+        await finish('disallowed');
+        return;
+      }
+      await requirePublisherDomainAllowed(db, GUARDIAN_RSS_HOST);
+      targets.push(GUARDIAN_RSS_HOST);
+      const preferred = (await storedGuardianRssRoutes(db, row.id, configured))[0] ?? null;
+      const lookup = await recoverGuardianRssImage(source, row.canonical_url, null, preferred);
+      if (!lookup.proposed || !lookup.route_key) {
+        console.info('guardian_metadata_work', { article_id: articleId, reason: lookup.reason,
+          routes_checked: lookup.routes_checked.length, routes_unavailable: lookup.routes_unavailable.length });
+        const retry = lookup.reason === 'guardian_rss_recovery_incomplete';
+        await finish(retry ? 'transient' : 'unavailable', retry ? nextRetry(claimed.attempts, now) : null);
+        return;
+      }
+      guardianRoute = lookup.route_key;
+      metadata = { publisher: null, title: null, author: null, published_at: null, compact_title: null,
+        image_url: lookup.proposed.url, image_error: null, checked_at: at };
+    } else {
+      metadata = await resolvePublisherMetadata(db, row.id, row, source, {
+        title: row.title, author: row.author, published_at: row.published_at,
+        image_url: row.og_image_url, display_title: row.display_title, fresh: allowNewTitle,
+      }, url => targets.push(url));
+    }
   } catch (error) {
     const status = publisherMetadataFailure(error);
     await finish(status, status === 'transient' ? nextRetry(claimed.attempts, now) : null);
@@ -206,7 +246,7 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
   const author = row.author ?? (row.protection_author ? null : metadata.author);
   const publishedAt = row.published_at ?? (row.protection_date ? null : metadata.published_at);
   const image = row.og_image_url ?? metadata.image_url;
-  const compact = row.display_title ?? metadata.compact_title;
+  const compact = row.display_title ?? (manual ? null : metadata.compact_title);
   const outcome = observedMetadataOutcome({ author, published_at: publishedAt, preview_url: image }, metadata);
   const retryAt = outcome === 'transient' ? nextRetry(claimed.attempts, now) : null;
   if (title === row.title && publisher === row.publisher && author === row.author &&
@@ -214,31 +254,42 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
     await finish(outcome, retryAt);
     return;
   }
-  const [changed] = await db.batch([
+  const statements = [
     db.prepare(`UPDATE media_articles SET title = ?, publisher = ?, author = ?, published_at = ?,
       og_image_url = ?, display_title = ?, display_title_origin = CASE
         WHEN display_title IS NULL AND ? IS NOT NULL THEN 'publisher' ELSE display_title_origin END,
       preview_metadata_checked_at = CASE WHEN og_image_url IS NULL AND ? IS NOT NULL THEN ?
         ELSE preview_metadata_checked_at END,
       updated_at = ?, revision = revision + 1
-      WHERE id = ? AND revision = ? AND source_key = ? AND image_policy = 'remote_preview'
+      WHERE id = ? AND revision = ? AND source_key = ? AND image_policy = ?
         AND title IS ? AND publisher IS ? AND author IS ? AND published_at IS ?
         AND og_image_url IS ? AND display_title IS ?
         AND EXISTS (SELECT 1 FROM media_sources s WHERE s.source_key = media_articles.source_key
-          AND s.retired_at IS NULL AND s.image_policy = 'remote_preview' AND s.name = ?
-          AND s.canonical_domain = ? AND (s.enabled = 1
-            OR s.source_key GLOB 'discovered-publisher-*'))
+          AND s.retired_at IS NULL AND s.image_policy = ? AND s.name = ?
+          AND s.canonical_domain = ? AND s.updated_at = ?)
         AND EXISTS (SELECT 1 FROM media_article_metadata_work w WHERE w.article_id = media_articles.id
           AND w.lease_token = ?)
         AND ${publisherAdmissionSql(targets)} AND ${admissionOpenSql('media_articles.canonical_url_hash')}
         RETURNING id`)
       .bind(title, publisher, author, publishedAt, image, compact, compact, image, at, at,
-        row.id, row.revision, row.source_key, row.title, row.publisher, row.author, row.published_at,
-        row.og_image_url, row.display_title, source.name, source.canonical_domain, token),
+        row.id, row.revision, row.source_key, row.image_policy, row.title, row.publisher,
+        row.author, row.published_at, row.og_image_url, row.display_title, source.image_policy,
+        source.name, source.canonical_domain, row.source_updated_at, token),
     db.prepare(`UPDATE media_article_metadata_work SET status = ?, reconcile_pending = 1, checked_at = ?
       WHERE article_id = ? AND lease_token = ? AND changes() = 1`)
       .bind(outcome, at, row.id, token),
-  ]);
+  ];
+  if (guardianRoute) {
+    statements.push(db.prepare(`INSERT INTO media_article_events (article_id, event_key, event_type, actor_type,
+      from_status, to_status, revision, created_at, metadata_json)
+      SELECT a.id, ?, 'edited', 'discovery', a.status, a.status, a.revision, ?, ?
+      FROM media_articles a JOIN media_article_metadata_work w ON w.article_id = a.id
+      WHERE a.id = ? AND a.revision = ? AND w.lease_token = ? AND changes() = 1`)
+      .bind(`discovery:guardian-image:${token}`, at, JSON.stringify({ field: 'guardian_rss_image',
+        provider_key: 'publisher_rss', route_key: guardianRoute, before: row.og_image_url, after: image }),
+      row.id, row.revision + 1, token));
+  }
+  const [changed] = await db.batch(statements);
   if (changed?.results.length) {
     await finishReconciliation(db, row, token, retryAt);
   } else {

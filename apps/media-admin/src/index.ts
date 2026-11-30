@@ -4,10 +4,11 @@ import { wakeNewsEmailOutbox, ArticleStatus, bearerMatches, boundedLimit, HttpEr
   BLUESKY_IN_PROGRESS_SQL, reconcileBlueskyPublications,
   FACEBOOK_PLACEHOLDERS, FACEBOOK_TEMPLATE_MAX_LENGTH,
   validateFacebookTemplate, requireThreadsEligibility, threadsEligibility,
-  loadSource, type Status } from '@uk-aq-media/core';
+  loadSource, publisherAdmissionSql, reconcileHomepageLatestSixStatement, requirePublisherDomainAllowed,
+  type Status } from '@uk-aq-media/core';
 import {
-  admissionDiagnostics, admissionApprovalSql, articleAdmission, articleAdmissions, discoverGuardianPreviewForArticle, GUARDIAN_ROUTES,
-  type GuardianPreviewCandidate, type GuardianPreviewLookup,
+  admissionDiagnostics, admissionApprovalSql, admissionOpenSql, articleAdmission, articleAdmissions,
+  GUARDIAN_RSS_HOST, recoverGuardianRssImage, type GuardianPreviewCandidate, type GuardianRssRecovery,
 } from '@uk-aq-media/discovery';
 import {
   D1DisplayTitleNeuronLedger, LocalRequestBudget, WorkersAiDisplayTitleProvider,
@@ -59,15 +60,16 @@ type AdminBlueskyPublicationRow = {
 type AdminFacebookPublicationRow = AdminBlueskyPublicationRow;
 
 const ManualDisplayTitleBody = z.object({ display_title: z.string().nullable() }).strict();
-const GuardianImagePreviewBody = z.object({
-  route_key: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).max(100),
-}).strict();
+const GuardianRouteKey = z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).max(100);
+const GuardianImagePreviewBody = z.object({ route_key: GuardianRouteKey.nullable().optional() }).strict();
 const GuardianImageApplyBody = z.object({
-  route_key: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).max(100),
+  route_key: GuardianRouteKey,
+  preferred_route_key: GuardianRouteKey.nullable().optional(),
+  expected_revision: z.number().int().nonnegative().optional(),
   expected_current_image_url: z.string().min(1).max(2048).nullable(),
   proposed_image_url: z.string().min(1).max(2048),
   confirm_replace_existing: z.literal(true),
-}).strict();
+}).strict().refine(input => input.preferred_route_key === undefined || input.expected_revision !== undefined);
 const GuardianBulkImageApplyBody = z.object({
   confirm_bulk_replace: z.literal(true),
   repair_token: z.string().regex(/^guardian-image-repair-v1:[a-f0-9]{64}$/),
@@ -135,8 +137,11 @@ type GuardianImageRow = {
   id: number;
   source_key: string;
   canonical_url: string;
+  original_url: string;
   title: string;
   status: Status;
+  revision: number;
+  source_updated_at: string;
   og_image_url: string | null;
   image_policy: string;
   preview_metadata_checked_at: string | null;
@@ -462,14 +467,11 @@ function presentGuardianImageCandidate(candidate: GuardianPreviewCandidate | nul
   } : null;
 }
 
-async function guardianImageRefreshProposal(db: D1Database, id: number,
-  routeKey: string): Promise<{ row: GuardianImageRow; lookup: GuardianPreviewLookup }> {
-  if (!GUARDIAN_ROUTES.some(route => route.route_key === routeKey)) {
-    throw new HttpError(400, 'invalid_guardian_route_key');
-  }
-  const row = await db.prepare(`SELECT id, source_key, canonical_url, title, status,
-      og_image_url, image_policy, preview_metadata_checked_at
-    FROM media_articles WHERE id = ?`).bind(id).first<GuardianImageRow>();
+async function guardianImageRow(db: D1Database, id: number): Promise<GuardianImageRow> {
+  const row = await db.prepare(`SELECT a.id, a.source_key, a.canonical_url, a.original_url, a.title, a.status,
+      a.revision, a.og_image_url, a.image_policy, a.preview_metadata_checked_at, s.updated_at AS source_updated_at
+    FROM media_articles a JOIN media_sources s ON s.source_key = a.source_key AND s.retired_at IS NULL
+    WHERE a.id = ?`).bind(id).first<GuardianImageRow>();
   if (!row) throw new HttpError(404, 'article_not_found');
   if (row.source_key !== 'the-guardian') {
     throw new HttpError(409, 'guardian_image_refresh_requires_guardian_article');
@@ -477,38 +479,44 @@ async function guardianImageRefreshProposal(db: D1Database, id: number,
   if (row.image_policy !== 'remote_preview') {
     throw new HttpError(409, 'guardian_image_refresh_blocked');
   }
+  return row;
+}
+
+async function guardianImageRefreshProposal(db: D1Database, row: GuardianImageRow,
+  preferredRoute: string | null): Promise<GuardianRssRecovery> {
+  await requirePublisherDomainAllowed(db, row.canonical_url);
+  await requirePublisherDomainAllowed(db, row.original_url);
+  await requirePublisherDomainAllowed(db, GUARDIAN_RSS_HOST);
   const source = await loadSource(db, 'the-guardian');
   if (!source || !source.enabled || source.image_policy !== 'remote_preview') {
     throw new HttpError(409, 'guardian_image_refresh_blocked');
   }
-  let lookup: GuardianPreviewLookup;
   try {
-    lookup = await discoverGuardianPreviewForArticle(source, routeKey,
-      row.canonical_url, row.og_image_url);
-  } catch {
+    return await recoverGuardianRssImage(source, row.canonical_url, row.og_image_url, preferredRoute);
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
     throw new HttpError(502, 'guardian_rss_preview_unavailable');
   }
-  if (!lookup.article_found) {
-    throw new HttpError(409, 'guardian_article_not_in_current_route');
-  }
-  if (!lookup.proposed) {
-    throw new HttpError(409, 'guardian_rss_preview_unavailable');
-  }
-  return { row, lookup };
 }
 
-function guardianImageRefreshView(row: GuardianImageRow, lookup: GuardianPreviewLookup,
-  routeKey: string) {
+function guardianImageRefreshView(row: GuardianImageRow, lookup: GuardianRssRecovery,
+  preferredRoute: string | null) {
   const proposed = lookup.proposed;
-  const replacementRequired = proposed !== null && row.og_image_url !== proposed.url;
+  const changed = proposed !== null && row.og_image_url !== proposed.url;
   return {
     article: {
       id: row.id,
       title: row.title,
       canonical_url: row.canonical_url,
       status: row.status,
+      revision: row.revision,
     },
-    route_key: routeKey,
+    route_key: lookup.route_key,
+    preferred_route_key: preferredRoute,
+    article_found: lookup.article_found,
+    routes_checked: lookup.routes_checked,
+    routes_unavailable: lookup.routes_unavailable,
+    reason: lookup.reason ?? (changed ? null : 'metadata_complete_or_unchanged'),
     current_image: row.og_image_url === null ? null : {
       url: row.og_image_url,
       kind: lookup.current?.kind ?? null,
@@ -518,8 +526,9 @@ function guardianImageRefreshView(row: GuardianImageRow, lookup: GuardianPreview
       origin: 'unknown',
     },
     proposed_image: presentGuardianImageCandidate(proposed),
-    replacement_required: replacementRequired,
-    individual_confirmation_required: row.og_image_url !== null && replacementRequired,
+    has_useful_change: changed,
+    replacement_required: row.og_image_url !== null && changed,
+    individual_confirmation_required: row.og_image_url !== null && changed,
   };
 }
 
@@ -527,8 +536,12 @@ async function previewGuardianImageRefresh(request: Request, db: D1Database,
   id: number): Promise<Response> {
   const parsed = GuardianImagePreviewBody.safeParse(await boundedJson(request));
   if (!parsed.success) throw new HttpError(400, 'invalid_guardian_image_preview_body');
-  const { row, lookup } = await guardianImageRefreshProposal(db, id, parsed.data.route_key);
-  return json({ refresh: guardianImageRefreshView(row, lookup, parsed.data.route_key) });
+  const row = await guardianImageRow(db, id);
+  const hold = await articleAdmission(db, id);
+  if (hold && row.status === 'pending') return json({ admission_hold: hold });
+  const preferred = parsed.data.route_key ?? null;
+  const lookup = await guardianImageRefreshProposal(db, row, preferred);
+  return json({ refresh: guardianImageRefreshView(row, lookup, preferred) });
 }
 
 async function applyGuardianImageRefresh(request: Request, db: D1Database,
@@ -536,32 +549,69 @@ async function applyGuardianImageRefresh(request: Request, db: D1Database,
   const parsed = GuardianImageApplyBody.safeParse(await boundedJson(request));
   if (!parsed.success) throw new HttpError(400, 'invalid_guardian_image_apply_body');
   const input = parsed.data;
-  const { row, lookup } = await guardianImageRefreshProposal(db, id, input.route_key);
+  const key = request.headers.get('Idempotency-Key');
+  if ((key !== null || input.expected_revision !== undefined) && !/^[A-Za-z0-9_-]{16,100}$/.test(key ?? '')) {
+    throw new HttpError(400, 'idempotency_key_required');
+  }
+  const eventKey = `admin:guardian-image:${key ?? crypto.randomUUID()}`;
+  const inputJson = JSON.stringify(input);
+  const replay = async () => {
+    const event = await db.prepare('SELECT article_id, metadata_json FROM media_article_events WHERE event_key = ?')
+      .bind(eventKey).first<{ article_id: number; metadata_json: string }>();
+    if (!event) return false;
+    if (event.article_id !== id || JSON.parse(event.metadata_json).request !== inputJson) {
+      throw new HttpError(409, 'idempotency_key_reused');
+    }
+    return true;
+  };
+  const row = await guardianImageRow(db, id);
+  if (await replay()) return json({ changed: true });
+  if (input.expected_revision !== undefined && row.revision !== input.expected_revision) {
+    throw new HttpError(409, 'article_revision_changed');
+  }
   if (row.og_image_url !== input.expected_current_image_url) {
     throw new HttpError(409, 'guardian_image_refresh_stale_current_image');
   }
-  if (lookup.proposed?.url !== input.proposed_image_url) {
+  const hold = await articleAdmission(db, id);
+  if (hold && row.status === 'pending') return json({ error: 'publisher_admission_held', admission_hold: hold }, 409);
+  const preferred = input.preferred_route_key === undefined ? input.route_key : input.preferred_route_key;
+  const lookup = await guardianImageRefreshProposal(db, row, preferred);
+  if (lookup.proposed?.url !== input.proposed_image_url || lookup.route_key !== input.route_key) {
     throw new HttpError(409, 'guardian_image_refresh_stale_proposal');
   }
   if (row.og_image_url === lookup.proposed.url) {
     return json({ changed: false,
-      refresh: guardianImageRefreshView(row, lookup, input.route_key) });
+      refresh: guardianImageRefreshView(row, lookup, preferred) });
   }
   const now = new Date().toISOString();
-  const changed = await db.prepare(`UPDATE media_articles SET
-      og_image_url = ?, preview_metadata_checked_at = ?, updated_at = ?
-    WHERE id = ? AND source_key = 'the-guardian' AND image_policy = 'remote_preview'
-      AND og_image_url IS ?
-    RETURNING id, source_key, canonical_url, title, status, og_image_url, image_policy,
-      preview_metadata_checked_at`).bind(lookup.proposed.url, now, now, id,
-        input.expected_current_image_url).first<GuardianImageRow>();
-  if (!changed) throw new HttpError(409, 'guardian_image_refresh_stale_current_image');
-  await reconcileHomepageLatestSix(db);
+  const audit = JSON.stringify({ field: 'guardian_rss_image', provider_key: 'publisher_rss',
+    route_key: lookup.route_key, before: row.og_image_url, after: lookup.proposed.url, request: inputJson });
+  const [changed] = await db.batch([
+    db.prepare(`UPDATE media_articles SET og_image_url = ?, preview_metadata_checked_at = ?,
+      updated_at = ?, revision = revision + 1, mutation_key = ?
+      WHERE id = ? AND revision = ? AND source_key = 'the-guardian' AND image_policy = 'remote_preview'
+        AND og_image_url IS ?
+        AND EXISTS (SELECT 1 FROM media_sources s WHERE s.source_key = 'the-guardian'
+          AND s.retired_at IS NULL AND s.enabled = 1 AND s.image_policy = 'remote_preview' AND s.updated_at = ?)
+        AND NOT EXISTS (SELECT 1 FROM media_article_events WHERE event_key = ?)
+        AND ${publisherAdmissionSql([row.canonical_url, row.original_url, GUARDIAN_RSS_HOST])}
+        AND ${admissionOpenSql('media_articles.canonical_url_hash')}`)
+      .bind(lookup.proposed.url, now, now, eventKey, id, row.revision, row.og_image_url, row.source_updated_at, eventKey),
+    db.prepare(`INSERT INTO media_article_events (article_id, event_key, event_type, actor_type,
+      from_status, to_status, revision, created_at, metadata_json)
+      SELECT id, ?, 'edited', 'admin', status, status, revision, ?, ? FROM media_articles
+      WHERE id = ? AND revision = ? AND mutation_key = ?`)
+      .bind(eventKey, now, audit, id, row.revision + 1, eventKey),
+    reconcileHomepageLatestSixStatement(db),
+  ]);
+  if (!changed?.meta.changes && !await replay()) {
+    throw new HttpError(409, 'guardian_image_refresh_stale_current_image');
+  }
   return json({ changed: true,
-    refresh: guardianImageRefreshView(changed, {
+    refresh: guardianImageRefreshView({ ...row, og_image_url: lookup.proposed.url, revision: row.revision + 1 }, {
       ...lookup,
       current: lookup.proposed,
-    }, input.route_key) });
+    }, preferred) });
 }
 
 async function previewBulkGuardianImageRefresh(db: D1Database): Promise<Response> {
@@ -1408,9 +1458,10 @@ export default {
       if (researchResponse) return researchResponse;
       const editorialResponse = await handleEditorialDashboard(request, env, url);
       if (editorialResponse) {
-        // An original-title correction must not wake the social publication outbox.
+        // Editorial metadata corrections do not wake the social publication outbox.
         return !url.pathname.startsWith('/admin/source-domain-blocks') &&
-          !url.pathname.endsWith('/original-title') && ['PUT', 'DELETE'].includes(request.method)
+          !url.pathname.endsWith('/original-title') && !url.pathname.endsWith('/metadata/apply') &&
+          ['PUT', 'DELETE'].includes(request.method)
           ? afterImageMutation(editorialResponse, env) : editorialResponse;
       }
       if (url.pathname === '/admin/articles/bulk/approve') {
@@ -1442,7 +1493,7 @@ export default {
         if (!Number.isSafeInteger(id)) throw new HttpError(400, 'invalid_article_id');
         return imageRefresh[2] === 'preview'
           ? await previewGuardianImageRefresh(request, env.MEDIA_DB, id)
-          : await afterImageMutation(await applyGuardianImageRefresh(request, env.MEDIA_DB, id), env);
+          : await applyGuardianImageRefresh(request, env.MEDIA_DB, id);
       }
       const titleDecision = /^\/admin\/articles\/([1-9]\d*)\/display-title\/(accept-ai|reject-ai)$/.exec(url.pathname);
       if (titleDecision) {

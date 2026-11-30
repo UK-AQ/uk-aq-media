@@ -1,12 +1,13 @@
 import {
-  canonicalizeUrl, domainBoundarySql, indexSyndicationHashes, loadAuthorRules, loadSource, publisherAdmissionSql,
+  canonicalizeUrl, domainBoundarySql, indexSyndicationHashes, loadAuthorRules, loadSource, permitsImageMetadata,
+  publisherAdmissionSql,
   publisherHttpsUrl, reconcileHomepageLatestSix, requirePublisherDomainAllowed, SourceSchema,
   type AuthorRule, type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import { ADMISSION_TABLE as table, loadArticleAcquisition, type AdmissionRow } from './admission-state';
 import { protectedHeadline, publisherAdmissionEvidence } from './admission-evidence';
 import { metadataEditProtectedSql, seedArticleMetadataWork } from './article-metadata-work';
-import { discoverGuardian, type GuardianRouteKey } from './guardian';
+import { configuredGuardianRouteKeys, discoverGuardian } from './guardian';
 import { publisherDiscoveryRouteConfigured, publisherDiscoveryRules, mediaDeterministicRelevanceFilter } from './index';
 import { persistArticle, persistDiscoveryEvidence, persistPossibleDuplicateHold } from './persistence';
 import { resolvePublisherMetadata, publisherRssMetadata, permitsPublisherHtml,
@@ -59,7 +60,7 @@ function temporaryManualSource(row: AdmissionRow): Source | null {
 }
 
 async function checkPublisher(db: D1Database, row: AdmissionRow, source: Source, articleId: number | null,
-  listing: DiscoveredArticle | undefined, targets: string[]): Promise<PublisherMetadata> {
+  articleImagePolicy: string, listing: DiscoveredArticle | undefined, targets: string[]): Promise<PublisherMetadata> {
   const now = new Date().toISOString();
   const listingMatch = listing && publisherRssMetadata(row.canonical_url, source.name, [listing], now);
   const listingMetadata = listingMatch && { ...listingMatch, first_party_listing: true };
@@ -69,7 +70,10 @@ async function checkPublisher(db: D1Database, row: AdmissionRow, source: Source,
   };
   if (source.source_key === 'the-guardian') {
     if (listingMetadata) return listingMetadata;
-    const feed = await discoverGuardian(source, row.route_key as GuardianRouteKey, async (input, init) => {
+    const route = row.provider_key === 'publisher_rss'
+      ? configuredGuardianRouteKeys(source).find(key => key === row.route_key) : undefined;
+    if (!route || articleImagePolicy !== 'remote_preview') throw new Error('admission_listing_route_unavailable');
+    const feed = await discoverGuardian(source, route, async (input, init) => {
       await allow(String(input));
       return fetch(input, init);
     });
@@ -77,8 +81,10 @@ async function checkPublisher(db: D1Database, row: AdmissionRow, source: Source,
     if (match) return { ...match, first_party_listing: true };
     throw new Error('admission_listing_no_longer_contains_article');
   }
+  const permitted = permitsImageMetadata(source.image_policy, articleImagePolicy);
   if (listingMetadata && (listingMetadata.publisher_restriction ||
-      !permitsPublisherHtml(source) && row.restriction < 3)) return listingMetadata;
+      (!permitted || !permitsPublisherHtml(source)) && row.restriction < 3)) return listingMetadata;
+  if (!permitted) throw new Error('article_head_not_permitted');
   try {
     const live = await resolvePublisherMetadata(db, articleId, row, source, {
       title: listing?.title ?? row.headline, author: null, published_at: null, image_url: null,
@@ -206,10 +212,8 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
     const beforeBoundaryListing = !atBoundary && !options.operator && options.listing
       ? publisherRssMetadata(row.canonical_url, source.name, [options.listing], now) : null;
     const metadata = beforeBoundaryListing ? { ...beforeBoundaryListing, first_party_listing: true }
-      : await checkPublisher(db, { ...row, ...discovery },
-        existing && existing.image_policy !== 'remote_preview' ? { ...source, image_policy: 'blocked' } : source,
-        existing?.id ?? null,
-        options.listing, targets);
+      : await checkPublisher(db, { ...row, ...discovery }, source, existing?.id ?? null,
+        existing?.image_policy ?? source.image_policy, options.listing, targets);
     if (!metadata) { await defer('verification_unavailable'); return; }
     const verifiedHeadline = metadata.verified_headline ??
       (metadata.first_party_listing ? metadata.title : null);
@@ -239,10 +243,10 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
       title: repairTitle ? article.title : existing.title,
       published_at: storedDate ?? (existing.protected_date ? null : article.published_at),
       author: existing.author ?? (existing.protected_author ? null : article.author),
-      image: existing.og_image_url ?? (existing.image_policy === 'remote_preview' &&
-        source.image_policy === 'remote_preview' ? article.preview_url : null),
+      image: existing.og_image_url ?? (permitsImageMetadata(source.image_policy, existing.image_policy)
+        ? article.preview_url : null),
     } : null;
-    const previewAllowed = !existing || existing.image_policy === 'remote_preview';
+    const previewAllowed = permitsImageMetadata(source.image_policy, existing?.image_policy);
     if (!previewAllowed) article.preview_url = null;
     const mutation = `publisher-admission:${token}`;
     const sourceGuard = configured ? `EXISTS (SELECT 1 FROM media_sources s WHERE s.source_key = ?
@@ -304,7 +308,7 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
         (SELECT id FROM media_articles WHERE canonical_url_hash = ?), updated_at = ?
         WHERE canonical_url_hash = ? AND promoted_article_id IS NULL AND ${released}`)
         .bind(hash, now, hash, hash, token));
-      if (source.image_policy === 'remote_preview') {
+      if (permitsImageMetadata(source.image_policy)) {
         statements.push(seedArticleMetadataWork(db, [{ hash, status: 'partial' }], now));
       }
     }

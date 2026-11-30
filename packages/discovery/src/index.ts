@@ -1,7 +1,7 @@
 import {
   z, deleteArticleBodyTerms, feedBodySearchTerms, loadAuthorRules, loadSource, permitsAi,
   replaceArticleBodyTerms, blockedPublisherHosts, findPublisherDomainBlock,
-  publisherHostname, publisherDomains, publisherAdmissionSql, requirePublisherDomainAllowed, HttpError,
+  publisherHostname, publisherDomains, publisherAdmissionSql, requirePublisherDomainAllowed, HttpError, permitsImageMetadata,
   reconcileHomepageLatestSix, type AuthorRule, type Source, type DiscoveredArticle,
 } from '@uk-aq-media/core';
 import {
@@ -64,7 +64,8 @@ export {
   hostnamePublisherLabel, verifiedPublisherName, type PublisherMetadata,
 } from './publisher-metadata';
 export {
-  enrichPersistedArticle, metadataEditProtectedSql, scheduleArticleMetadata, seedArticleMetadataWork,
+  enrichPersistedArticle, metadataEditProtectedSql, metadataWorkSourceEligible,
+  scheduleArticleMetadata, seedArticleMetadataWork,
 } from './article-metadata-work';
 
 
@@ -126,13 +127,13 @@ export { extractCawsArticlePreviewImage, fetchCawsArticlePreviewImage } from './
 export type { ArticleHeadMetadata } from './article-head-metadata';
 export {
   configuredGuardianRouteKeys, discoverGuardianCurrentRssImageView,
-  discoverGuardianPreviewForArticle, GUARDIAN_ROUTES, guardianPreviewForArticleFromFeed,
-  guardianRssImageViewFromFeeds, parseGuardianFeed, scheduledGuardianRouteKeys,
-  selectGuardianPreviewCandidate,
+  discoverGuardianPreviewForArticle, GUARDIAN_RSS_HOST, GUARDIAN_ROUTES, guardianPreviewForArticleFromFeed,
+  guardianRssImageViewFromFeeds, parseGuardianFeed, recoverGuardianRssImage, scheduledGuardianRouteKeys,
+  selectGuardianPreviewCandidate, storedGuardianRssRoutes,
 } from './guardian';
 export type {
   GuardianPreviewCandidate, GuardianPreviewLookup, GuardianRouteFeed, GuardianRouteKey,
-  GuardianRssArticleImageEvidence, GuardianRssCandidateEvidence, GuardianRssImageView,
+  GuardianRssArticleImageEvidence, GuardianRssCandidateEvidence, GuardianRssImageView, GuardianRssRecovery,
 } from './guardian';
 export { displayTitleNeuronRates };
 export { mediaDeterministicRelevanceFilter } from './relevance';
@@ -393,7 +394,7 @@ async function resolveDiscoveryMetadata(db: D1Database, source: Source, articles
     if (publisher) article.publisher = publisher;
     const recheck = ['communities-against-woodsmoke', FAMILIES_FOR_CLEAN_AIR_SOURCE_KEY].includes(source.source_key) &&
       stored?.preview_metadata_checked_at === PREVIEW_RECHECK_SENTINEL;
-    if (!permitsPublisherHtml(source) || stored && stored.image_policy !== 'remote_preview') continue;
+    if (!permitsPublisherHtml(source) || stored && !permitsImageMetadata(source.image_policy, stored.image_policy)) continue;
     if (source.source_key === 'dsawsp') {
       // This index already read each article's bounded metadata prefix.
       seeds.push({ hash, status: article.author && article.published_at && article.preview_url

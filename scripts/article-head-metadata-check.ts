@@ -281,8 +281,7 @@ try {
   const reclCodeRaw = await fetchArticleHeadMetadata(
     'https://www.reclamecode.nl/nieuws-agenda/nieuws/verantwoord-stoken-niet-zonder-onderbouwing/',
     reclCodeSource);
-  assert.equal(reclCodeRaw.previewUrl,
-    'https://www.reclamecode.nl/media/ixsnrzjq/thumb-houtkachel.jpg?height=720&width=1280');
+  assert.equal(reclCodeRaw.previewUrl, null);
   assert.equal(reclCodeRawRequests, 2);
 } finally { globalThis.fetch = originalFetch; }
 
@@ -491,13 +490,52 @@ globalThis.fetch = async input => {
 try {
   const independentMetadata = await fetchArticleHeadMetadata(
     'https://independent.co.uk/news/legacy', independentSource);
-  assert.equal(independentMetadata.previewUrl,
-    'https://static.independent.co.uk/legacy-image.jpg');
+  assert.equal(independentMetadata.previewUrl, null);
+  assert.equal(independentMetadata.identityDiagnostic, 'metadata_identity_conflict');
   assert.deepEqual(independentRequests, [
     'https://independent.co.uk/news/legacy',
     'https://www.the-independent.com/news/current',
   ]);
 } finally { globalThis.fetch = originalFetch; }
+
+let slashRequests = 0;
+globalThis.fetch = async () => ++slashRequests === 1
+  ? new Response(null, { status: 301, headers: { Location: '/article/' } })
+  : new Response(`<head><link rel="canonical" href="https://www.publisher.example/article/?utm_source=check">
+    <meta property="og:url" content="/article/"><meta property="og:image" content="/photo.jpg"></head>`,
+  { headers: { 'Content-Type': 'text/html' } });
+try {
+  const result = await fetchArticleHeadMetadata(article.canonical_url, source);
+  assert.equal(result.previewUrl, 'https://publisher.example/photo.jpg');
+  assert.equal(result.identityDiagnostic, 'metadata_identity_slash_verified');
+  assert.equal(slashRequests, 2);
+} finally { globalThis.fetch = originalFetch; }
+
+const conflicting = extractPublisherArticleMetadata(`<head>
+  <meta property="og:url" content="/different-article">
+  <meta property="og:image" content="/wrong.jpg">
+  <script type="application/ld+json">{"@graph":[
+    {"@type":"NewsArticle","url":"/article","mainEntityOfPage":{"@id":"/another-article"},"image":"/wrong-graph.jpg"},
+    {"@type":"NewsArticle","url":"/article","publisher":{"name":"Publisher"},"datePublished":"2026-11-30"}
+  ]}</script></head><body>
+  <article itemid="/different-article"><meta itemprop="image" content="/wrong-marked.jpg"></article>
+  <article itemid="/article"><meta itemprop="author" content="Publisher Author">
+    <meta itemprop="image" content="/right.jpg"></article></body>`, article.canonical_url);
+assert.equal(conflicting.identityDiagnostic, 'metadata_identity_conflict');
+assert.equal(conflicting.ogImage, null);
+assert.equal(conflicting.author, 'Publisher Author');
+assert.equal(conflicting.publisher, 'Publisher');
+assert.equal(conflicting.publishedAt, '2026-11-30');
+assert.deepEqual(conflicting.structuredImages, ['/right.jpg']);
+assert.equal(conflicting.publicArticle, false);
+
+const malformedIdentity = extractArticleHeadMetadata(`<head>
+  <link rel="canonical" href="/article"><meta property="og:url" content="https://[">
+  <meta property="og:image" content="/wrong.jpg"><meta name="author" content="Publisher Author">
+</head>`, article.canonical_url);
+assert.equal(malformedIdentity.identityDiagnostic, 'metadata_identity_unusable');
+assert.equal(malformedIdentity.ogImage, null);
+assert.equal(malformedIdentity.author, 'Publisher Author');
 
 globalThis.fetch = async () => new Response(null,
   { status: 307, headers: { Location: 'https://attacker.example/article' } });

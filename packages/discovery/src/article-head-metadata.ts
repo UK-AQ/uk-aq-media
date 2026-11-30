@@ -1,9 +1,10 @@
 import {
-  canonicalizeUrl, guardianRemotePreviewUrl, normaliseArticleAuthorForStorage, publisherHttpsUrl, remotePreviewUrl,
+  canonicalizeUrl, guardianRemotePreviewUrl, HttpError, isCnaImageCdnUrl, normaliseArticleAuthorForStorage,
+  publisherHttpsUrl, remotePreviewUrl,
   type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import { ScanError } from './rss';
-import { parse, type DefaultTreeAdapterTypes } from 'parse5';
+import { parse, serializeOuter, type DefaultTreeAdapterTypes } from 'parse5';
 import { extractArticleVisiblePreviewImage, fetchArticleVisiblePreviewImage } from './article-visible-image';
 import { extractDsawspArticlePreviewImage, fetchDsawspArticlePreviewImage } from './dsawsp';
 import { extractFamiliesForCleanAirPublishedDate } from './families-for-clean-air-date';
@@ -13,7 +14,22 @@ import { passwordFormMarker, protectedHeadline, type PublisherRestriction } from
 export { publisherPublicationDate } from './publisher-publication-date';
 
 const MAX_HEAD_BYTES = 256 * 1024;
-type ArticleIdentity = { canonicalUrl: string; source: Pick<Source, 'source_key' | 'canonical_domain'> };
+type ArticleIdentity = { canonicalUrl: string; requestedUrl?: string;
+  source: Pick<Source, 'source_key' | 'canonical_domain'> };
+export type MetadataIdentityDiagnostic = 'metadata_identity_conflict' |
+  'metadata_identity_unusable' | 'metadata_identity_slash_verified';
+type UrlEvidence = 'exact' | 'slash' | 'conflict' | 'unusable';
+
+type ResponseIdentity = {
+  unscoped: boolean;
+  canonical: boolean;
+  declared: boolean;
+  standard: boolean;
+  social: boolean;
+  twitter: boolean;
+  diagnostic?: MetadataIdentityDiagnostic;
+  matches: (value: unknown) => boolean;
+};
 
 const HTML_METADATA_ENTITIES: Readonly<Record<string, string>> = {
   amp: '&', apos: "'", bull: '•', cent: '¢', copy: '©', deg: '°', euro: '€',
@@ -84,6 +100,9 @@ type NativeMetadata = {
   publishedAtConflict?: boolean;
   structuredImages?: string[];
   publicContent?: boolean;
+  rejectedScope?: boolean;
+  hasArticleScope?: boolean;
+  imageScope?: MarkedElement;
 };
 
 function text(value: unknown): string | null {
@@ -114,26 +133,38 @@ function asArray(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [value];
 }
 
-function recordUrl(value: unknown): unknown {
+function recordUrls(value: unknown): unknown[] {
   const record = jsonLdRecord(value);
-  return record ? record['@id'] ?? record.url : value;
+  return record ? [record['@id'], record.url].filter(entry => entry !== undefined) : [value];
 }
 
-function sameArticle(value: unknown, requestUrl?: string, identity?: ArticleIdentity): boolean {
-  if (!requestUrl || typeof value !== 'string' || value.startsWith('#')) return false;
+function articleUrlEvidence(value: unknown, finalUrl: string, canonical: URL,
+  source: ArticleIdentity['source'] | string): UrlEvidence {
+  if (typeof value !== 'string') return 'unusable';
+  const raw = decodeHtmlEntities(value).trim();
+  if (!raw || raw.startsWith('#') || /[\\\s]|%(?![a-f0-9]{2})/i.test(raw)) return 'unusable';
+  const rawPath = raw.split(/[?#]/, 1)[0]!;
+  if (/(?:^|\/)(?:\.|%2e){1,2}(?:\/|$)/i.test(rawPath)) return 'unusable';
   try {
-    const expected = new URL(requestUrl);
-    const actual = new URL(value, expected);
-    if (identity) return canonicalizeUrl(actual.href, identity.source) === identity.canonicalUrl;
-    const domain = expected.hostname;
-    return canonicalizeUrl(actual.href, domain) === canonicalizeUrl(expected.href, domain);
-  } catch { return false; }
+    const actual = new URL(raw, finalUrl);
+    if (actual.protocol !== 'https:' || actual.username || actual.password || actual.port) return 'unusable';
+    if (!publisherHttpsUrl(actual.href, source)) return 'conflict';
+    const normalized = new URL(canonicalizeUrl(actual.href, source));
+    if (normalized.href === canonical.href) return 'exact';
+    const path = normalized.pathname;
+    const storedPath = canonical.pathname;
+    const shorter = path.length < storedPath.length ? path : storedPath;
+    const longer = path.length < storedPath.length ? storedPath : path;
+    if (normalized.origin === canonical.origin && normalized.search === canonical.search && shorter !== '/' &&
+        !shorter.endsWith('/') && !/%(?:2f|5c|25)/i.test(shorter) && longer === shorter + '/') return 'slash';
+    return 'conflict';
+  } catch { return 'unusable'; }
 }
 
-function structuredArticleMetadata(htmlHead: string, requestUrl: string | undefined,
-  pageTitle: string | null, identity?: ArticleIdentity): NativeMetadata {
-  const matched: Record<string, unknown>[] = [];
-  const anonymous: Record<string, unknown>[] = [];
+type ArticleRecord = { node: Record<string, unknown>; urls: unknown[] };
+
+function structuredArticleRecords(htmlHead: string): ArticleRecord[] {
+  const records: ArticleRecord[] = [];
   for (const match of htmlHead.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
     const attributes = metaAttributes(match[1] ?? '');
     if (attributes.get('type')?.trim().toLowerCase() !== 'application/ld+json') continue;
@@ -146,19 +177,72 @@ function structuredArticleMetadata(htmlHead: string, requestUrl: string | undefi
       for (const node of [record, jsonLdRecord(record.mainEntity), ...asArray(record['@graph']).map(jsonLdRecord)]) {
         if (!node || !jsonLdArticleType(node['@type']) &&
           !asArray(node['@type']).some(type => typeof type === 'string' && /(?:^|[/#])BlogPosting$/i.test(type))) continue;
-        const urls = [node.url, node.mainEntityOfPage, node['@id']].map(recordUrl)
-          .filter(value => typeof value === 'string' && !value.startsWith('#'));
-        if (urls.length > 0 && urls.every(value => sameArticle(value, requestUrl, identity))) matched.push(node);
-        if (!urls.length && pageTitle && text(node.headline) === pageTitle) anonymous.push(node);
+        const urls = [node.url, node.mainEntityOfPage].filter(value => value !== undefined).flatMap(recordUrls);
+        // A fragment-only JSON-LD node ID identifies a node, not a page URL.
+        if (node['@id'] !== undefined && !(typeof node['@id'] === 'string' && node['@id'].startsWith('#'))) {
+          urls.push(node['@id']);
+        }
+        records.push({ node, urls });
       }
     }
   }
+  return records;
+}
+
+function assessResponseIdentity(finalUrl: string | undefined, article: ArticleIdentity | undefined,
+  canonicalLinks: unknown[], ogUrls: unknown[], twitterUrls: unknown[], records: ArticleRecord[],
+  markedConflict: boolean): ResponseIdentity {
+  if (!finalUrl) return { unscoped: true, canonical: false, declared: false, standard: true, social: true, twitter: true,
+    matches: () => false };
+  const source = article?.source ?? new URL(finalUrl).hostname;
+  const canonical = new URL(article?.canonicalUrl ?? canonicalizeUrl(finalUrl, source));
+  const grade = (value: unknown) => articleUrlEvidence(value, finalUrl, canonical, source);
+  const requested = grade(article?.requestedUrl ?? article?.canonicalUrl ?? finalUrl);
+  const final = grade(finalUrl);
+  const links = canonicalLinks.map(grade);
+  const graph = records.filter(record => record.urls.length).map(record => record.urls.map(grade));
+  const equivalent = (signals: UrlEvidence[]) => signals.length > 0 &&
+    signals.every(signal => signal === 'exact' || signal === 'slash');
+  // The actual response must have traversed only permitted transport and itself
+  // be on the stored path or its slash variant. Declarations cannot fix a different path.
+  const slashVerified = requested === 'exact' && final === 'slash' &&
+    (equivalent(links) || graph.some(equivalent));
+  const verified = requested === 'exact' && (final === 'exact' || slashVerified);
+  const accepted = (signal: UrlEvidence) => signal === 'exact' || signal === 'slash' && slashVerified;
+  const matches = (value: unknown) => verified && accepted(grade(value));
+  const og = ogUrls.map(grade);
+  const twitter = twitterUrls.map(grade);
+  const canonicalMatch = links.length > 0 && links.every(accepted);
+  const ogMatch = og.length > 0 && og.every(accepted);
+  const twitterMatch = twitter.length > 0 && twitter.every(accepted);
+  const conflictingGraph = graph.some(signals => signals.some(accepted) && signals.includes('conflict')) ||
+    graph.length > 0 && graph.every(signals => !signals.every(accepted)) && graph.some(signals => signals.includes('conflict'));
+  const conflict = markedConflict || requested === 'conflict' || final === 'conflict' ||
+    [...links, ...og, ...twitter].includes('conflict') || conflictingGraph;
+  const unusable = !verified || [...links, ...og, ...twitter].some(signal => !accepted(signal)) ||
+    graph.length > 0 && graph.every(signals => !signals.every(accepted));
+  const unscoped = verified && !conflict && !unusable;
+  const social = verified && (ogMatch || !og.length && (canonicalMatch || unscoped));
+  return { unscoped, matches, canonical: canonicalMatch && verified,
+    declared: verified && (canonicalMatch || ogMatch),
+    standard: verified && (unscoped || canonicalMatch || ogMatch || twitterMatch),
+    social, twitter: twitter.length ? verified && twitterMatch : social,
+    diagnostic: conflict ? 'metadata_identity_conflict' : unusable ? 'metadata_identity_unusable'
+      : slashVerified ? 'metadata_identity_slash_verified' : undefined };
+}
+
+function structuredArticleMetadata(recordsWithUrls: ArticleRecord[], finalUrl: string | undefined,
+  pageTitle: string | null, identity: ResponseIdentity): NativeMetadata {
+  const matched = recordsWithUrls.filter(record => record.urls.length && record.urls.every(identity.matches))
+    .map(record => record.node);
+  const anonymous = identity.unscoped && pageTitle ? recordsWithUrls
+    .filter(record => !record.urls.length && text(record.node.headline) === pageTitle).map(record => record.node) : [];
   const records = matched.length ? matched : anonymous.length === 1 ? anonymous : [];
   const publishers = records.map(record => {
     const publisher = jsonLdRecord(record.publisher);
-    if (publisher?.url && requestUrl) {
+    if (publisher?.url && finalUrl) {
       try {
-        const page = new URL(requestUrl);
+        const page = new URL(finalUrl);
         const site = new URL(String(publisher.url), page);
         if (!publisherHttpsUrl(site.href, page.hostname)) return null;
       } catch { return null; }
@@ -183,13 +267,14 @@ function structuredArticleMetadata(htmlHead: string, requestUrl: string | undefi
 type MarkedElement = DefaultTreeAdapterTypes.Element;
 const metadataExcluded = /(?:^|[\s_-])(?:related|recommend(?:ed|ations)?|sidebar|promo|teaser|breadcrumb|site-nav)(?:$|[\s_-])/i;
 
-function markedArticleMetadata(document: DefaultTreeAdapterTypes.Document, url: string,
-  expectedTitles: string[], headings: MarkedElement[], identity?: ArticleIdentity): NativeMetadata {
+function markedArticleMetadata(document: DefaultTreeAdapterTypes.Document,
+  expectedTitles: string[], headings: MarkedElement[], identity: ResponseIdentity): NativeMetadata {
   const articleType = /(?:^|[/#])(?:[a-z]*Article|BlogPosting)(?:\s|$)/i;
-  const scopes: Array<{ matchesUrl: boolean; containsArticle: boolean; fields: Record<'explicitHeadline' | 'author' | 'publishedAt', string[]>;
-    images: string[]; publicContent: boolean }> = [];
+  const scopes: Array<{ root: MarkedElement; urls: unknown[]; containsArticle: boolean;
+    fields: Record<'explicitHeadline' | 'author' | 'publishedAt', string[]>;
+    images: string[]; headings: MarkedElement[]; publicContent: boolean }> = [];
   type Scope = typeof scopes[number];
-  const stack = document.childNodes.map(node => ({ node, scope: null as Scope | null }));
+  const stack = document.childNodes.map(node => ({ node, scope: null as Scope | null, nestedEntity: false }));
   while (stack.length) {
     const entry = stack.pop()!;
     const { node } = entry;
@@ -199,25 +284,30 @@ function markedArticleMetadata(document: DefaultTreeAdapterTypes.Document, url: 
     if (['aside', 'footer', 'nav', 'template', 'script', 'style'].includes(tag) ||
         attrs.has('hidden') || attrs.get('aria-hidden') === 'true' ||
         metadataExcluded.test([attrs.get('class'), attrs.get('id')].join(' '))) continue;
-    if (tag === 'h1') headings.push(node);
-
     let scope = entry.scope;
-    if (articleType.test(attrs.get('itemtype') ?? '') || tag === 'article') {
+    const articleScope = articleType.test(attrs.get('itemtype') ?? '') || tag === 'article';
+    if (articleScope) {
       // Some pages mark the same article with both an outer microdata container
       // and an inner article element, so recognise the first explicit scope.
       const itemId = attrs.get('itemid');
-      if (itemId && !sameArticle(itemId, url, identity)) continue;
-      if (!scope) {
-        scope = { matchesUrl: Boolean(itemId), containsArticle: tag === 'article',
-          fields: { explicitHeadline: [], author: [], publishedAt: [] }, images: [], publicContent: false };
+      if (!scope || itemId !== undefined) {
+        scope = { root: node, urls: itemId === undefined ? [] : [itemId], containsArticle: tag === 'article',
+          fields: { explicitHeadline: [], author: [], publishedAt: [] }, images: [], headings: [], publicContent: false };
         scopes.push(scope);
       } else if (tag === 'article') {
         if (scope.containsArticle) continue;
         scope.containsArticle = true;
       }
     }
+    if (tag === 'h1') (scope?.headings ?? headings).push(node);
+    const nestedEntity = articleScope ? false : entry.nestedEntity;
     const properties = (attrs.get('itemprop') ?? '').toLowerCase().split(/\s+/);
     if (scope) {
+      if (!nestedEntity && (properties.includes('url') || properties.includes('mainentityofpage'))) {
+        const value = attrs.get('href') ?? attrs.get('content') ?? attrs.get('itemid');
+        // The nested entity can declare its URL on a child itemprop=url.
+        if (value !== undefined || !attrs.has('itemscope')) scope.urls.push(value);
+      }
       const save = (field: keyof Scope['fields'], raw: unknown): void => {
         const value = text(raw);
         if (value) scope.fields[field].push(value);
@@ -246,21 +336,29 @@ function markedArticleMetadata(document: DefaultTreeAdapterTypes.Document, url: 
         if (image) scope.images.push(image);
       }
     }
-    for (const child of [...node.childNodes].reverse()) stack.push({ node: child, scope });
+    // Nested entities such as authors own their URL. mainEntityOfPage may
+    // instead carry the article reference on a child property.
+    const childEntity = nestedEntity || !articleScope && attrs.has('itemscope') &&
+      !properties.includes('mainentityofpage');
+    for (const child of [...node.childNodes].reverse()) stack.push({ node: child, scope, nestedEntity: childEntity });
   }
-  const matchedByUrl = scopes.filter(scope => scope.matchesUrl);
-  const matchedByTitle = scopes.filter(scope =>
+  const matchedByUrl = scopes.filter(scope => scope.urls.length && scope.urls.every(identity.matches));
+  const rejectedScope = scopes.some(scope => scope.urls.length > 0 && !matchedByUrl.includes(scope));
+  const anonymous = identity.unscoped && !rejectedScope ? scopes.filter(scope => !scope.urls.length) : [];
+  const matchedByTitle = anonymous.filter(scope =>
     scope.fields.explicitHeadline.some(title => expectedTitles.includes(title)));
-  const ranked = matchedByUrl.length ? matchedByUrl : matchedByTitle.length ? matchedByTitle : scopes;
+  const ranked = matchedByUrl.length ? matchedByUrl : matchedByTitle.length ? matchedByTitle : anonymous;
   const scope = ranked.length === 1 ? ranked[0] : null;
-  if (!scope) return {};
+  if (!scope) return { rejectedScope, hasArticleScope: scopes.length > 0 };
+  headings.push(...scope.headings);
   const explicitHeadline = uniqueValue(scope.fields.explicitHeadline);
   return {
     explicitHeadline,
-    verifiedHeadline: scope.matchesUrl || matchedByTitle.includes(scope) ? explicitHeadline : null,
+    verifiedHeadline: matchedByUrl.includes(scope) || matchedByTitle.includes(scope) ? explicitHeadline : null,
     author: uniqueValue(scope.fields.author),
     ...publicationEvidence(scope.fields.publishedAt),
-    structuredImages: scope.images, publicContent: scope.publicContent,
+    structuredImages: scope.images, publicContent: scope.publicContent, rejectedScope,
+    hasArticleScope: true, imageScope: scope.root,
   };
 }
 
@@ -380,8 +478,8 @@ function labelledHeaderDate(element: MarkedElement, next: MarkedElement | undefi
 }
 
 function webflowArticleHeader(document: DefaultTreeAdapterTypes.Document, heading: MarkedElement | undefined,
-  url: string, head: ArticleHeadMetadata, identity?: ArticleIdentity): NativeMetadata {
-  if (!heading?.sourceCodeLocation?.endTag || !sameArticle(url, url, identity)) return {};
+  url: string, head: ArticleHeadMetadata, identity: ResponseIdentity): NativeMetadata {
+  if (!heading?.sourceCodeLocation?.endTag || !identity.unscoped) return {};
   const html = document.childNodes.find((node): node is MarkedElement => 'tagName' in node && node.tagName === 'html');
   const pageHead = html && elementChildren(html).find(node => node.tagName === 'head');
   const declarations = pageHead ? elementChildren(pageHead) : [];
@@ -389,16 +487,6 @@ function webflowArticleHeader(document: DefaultTreeAdapterTypes.Document, headin
   const generator = declarations.some(node => node.tagName === 'meta' &&
     attribute(node, 'name')?.toLowerCase() === 'generator' && /^webflow$/i.test(attribute(node, 'content') ?? ''));
   if (!markers && !generator) return {};
-  const matchingUrls = declarations.flatMap(node => {
-    if (node.tagName === 'link' && attribute(node, 'rel')?.toLowerCase().split(/\s+/).includes('canonical')) {
-      return [attribute(node, 'href')];
-    }
-    if (node.tagName === 'meta' && attribute(node, 'property')?.toLowerCase() === 'og:url') {
-      return [attribute(node, 'content')];
-    }
-    return [];
-  });
-  if (matchingUrls.some(value => !sameArticle(value, url, identity))) return {};
   const articleType = declarations.some(node => node.tagName === 'meta' &&
     attribute(node, 'property')?.toLowerCase() === 'og:type' &&
     attribute(node, 'content')?.toLowerCase().trim() === 'article');
@@ -435,8 +523,8 @@ function webflowArticleHeader(document: DefaultTreeAdapterTypes.Document, headin
   const value = dates[0];
   const publishedAt = value && distinct.size === 1 ? value : null;
   const primary = Boolean(headerContext || labelledDates.length);
-  const article = articleType || head.verifiedHeadline || matchingUrls.length && publishedAt ||
-    knownPermalink && (matchingUrls.length || labelledDates.length);
+  const article = articleType || head.verifiedHeadline || identity.declared && publishedAt ||
+    knownPermalink && (identity.declared || labelledDates.length);
   if (!primary || !article) return {};
   const explicitHeadline = text(markedText(heading));
   return { explicitHeadline, verifiedHeadline: explicitHeadline, publishedAt };
@@ -460,54 +548,70 @@ export type ArticleHeadMetadata = {
   structuredImages?: string[];
   restriction?: PublisherRestriction;
   publicArticle?: boolean;
+  identityDiagnostic?: MetadataIdentityDiagnostic;
 };
 
-export function extractArticleHeadMetadata(htmlHead: string, requestUrl?: string,
-  identity?: ArticleIdentity): ArticleHeadMetadata {
-  htmlHead = htmlHead.split(/<body\b/i, 1)[0] ?? '';
+type HeadInspection = { metadata: ArticleHeadMetadata; identity: ResponseIdentity };
+
+function inspectArticleHead(html: string, finalUrl?: string, article?: ArticleIdentity,
+  markedConflict = false): HeadInspection {
+  const htmlHead = html.replace(/<!--(?:[\s\S]*?-->|[\s\S]*$)/g, '').split(/<\/head\s*>|<body\b/i, 1)[0] ?? '';
+  const markup = htmlHead.replace(/<(script|style|template|noscript)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '');
   const metadata = new Map<string, string | null>();
-  for (const tag of htmlHead.match(/<meta\b[^>]*>/gi) ?? []) {
+  const ogUrls: unknown[] = [];
+  const twitterUrls: unknown[] = [];
+  const canonicalLinks: unknown[] = [];
+  for (const tag of markup.match(/<(?:meta|link)\b[^>]*>/gi) ?? []) {
     const attributes = metaAttributes(tag);
+    if (/^<link/i.test(tag)) {
+      if (attributes.get('rel')?.toLowerCase().split(/\s+/).includes('canonical')) {
+        canonicalLinks.push(attributes.get('href'));
+      }
+      continue;
+    }
     const name = (attributes.get('property') ?? attributes.get('name'))?.toLowerCase();
     const content = attributes.get('content');
+    if (name === 'og:url') ogUrls.push(content);
+    if (name === 'twitter:url') twitterUrls.push(content);
     if (name && content) {
       const previous = metadata.get(name);
       if (previous === undefined) metadata.set(name, content);
       else if (previous !== content) metadata.set(name, null);
     }
   }
-  const title = (name: string): string | null => {
+  const rawText = (name: string): string | null => {
     const value = metadata.get(name);
     return value ? normaliseMetadataText(value) || null : null;
   };
-  const htmlTitle = text(/<title\b[^>]*>([\s\S]*?)<\/title\s*>/i.exec(htmlHead)?.[1]);
-  const ogUrl = title('og:url');
-  if (requestUrl && (metadata.has('og:url') && !ogUrl || ogUrl && !sameArticle(ogUrl, requestUrl, identity))) {
-    for (const key of metadata.keys()) {
-      if (/^(?:og:|twitter:|article:)/.test(key)) metadata.delete(key);
-    }
-  }
-  const structured = structuredArticleMetadata(htmlHead, requestUrl, title('og:title') ?? htmlTitle, identity);
+  const records = structuredArticleRecords(htmlHead.replace(
+    /<(style|template|noscript)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, ''));
+  const identity = assessResponseIdentity(finalUrl, article, canonicalLinks, ogUrls, twitterUrls, records, markedConflict);
+  const usable = (name: string) => name.startsWith('twitter:') ? identity.twitter
+    : /^(?:og:|article:)/.test(name) ? identity.social : identity.standard;
+  const title = (name: string) => usable(name) ? rawText(name) : null;
+  const rawHtmlTitle = text(/<title\b[^>]*>([\s\S]*?)<\/title\s*>/i.exec(markup)?.[1]);
+  const htmlTitle = identity.standard ? rawHtmlTitle : null;
+  const structured = structuredArticleMetadata(records, finalUrl, title('og:title') ?? htmlTitle, identity);
   const byline = [structured.author, title('author'), title('article:author'),
     title('og:article:author'), title('dc.creator'), title('dcterms.creator')]
     .find(value => value && !/^(?:https?:|mailto:|\/\/)/i.test(value));
   const dateProperties = ['article:published_time', 'og:article:published_time',
     'dcterms.issued', 'dc.date.issued', 'dc.date.published', 'datepublished'];
   const publication = structured.publishedAt || structured.publishedAtConflict ? structured
-    : dateProperties.some(name => metadata.has(name) && metadata.get(name) === null)
+    : dateProperties.some(name => usable(name) && metadata.has(name) && metadata.get(name) === null)
       ? { publishedAtConflict: true } : publicationEvidence(dateProperties.map(title));
   const passwordRequired = metadata.get('article:access_status')?.toLowerCase() === 'password_required';
   const restriction = passwordRequired ? 3 : [structured.explicitHeadline,
-    title('og:title'), title('twitter:title'), htmlTitle].some(protectedHeadline) ? 2 : undefined;
-  return {
+    rawText('og:title'), rawText('twitter:title'), rawHtmlTitle].some(protectedHeadline) ? 2 : undefined;
+  const result: ArticleHeadMetadata = {
     ...(restriction ? { restriction } : {}),
     ...(structured.explicitHeadline ? { explicitHeadline: structured.explicitHeadline } : {}),
-    ...(structured.verifiedHeadline && requestUrl && sameArticle(requestUrl, requestUrl, identity)
-      ? { verifiedHeadline: structured.verifiedHeadline } : {}),
+    ...(structured.verifiedHeadline ? { verifiedHeadline: structured.verifiedHeadline } : {}),
     ...(structured.structuredImages?.length ? { structuredImages: structured.structuredImages } : {}),
     ...(publication.publishedAtConflict ? { publishedAtConflict: true } : {}),
-    ogImage: metadata.get('og:image') ?? null,
-    twitterImage: metadata.get('twitter:image') ?? null,
+    ...(identity.diagnostic ? { identityDiagnostic: identity.diagnostic } : {}),
+    ogImage: identity.social ? metadata.get('og:image') ?? metadata.get('og:image:secure_url') ?? null : null,
+    twitterImage: identity.twitter ? metadata.get('twitter:image') ?? null : null,
     ogTitle: title('og:title'),
     twitterTitle: title('twitter:title'),
     htmlTitle,
@@ -518,6 +622,12 @@ export function extractArticleHeadMetadata(htmlHead: string, requestUrl?: string
     author: byline ?? null,
     publishedAt: publication.publishedAt ?? null,
   };
+  return { metadata: result, identity };
+}
+
+export function extractArticleHeadMetadata(htmlHead: string, requestUrl?: string,
+  identity?: ArticleIdentity): ArticleHeadMetadata {
+  return inspectArticleHead(htmlHead, requestUrl, identity).metadata;
 }
 
 function compactPublisherTitle(originalTitle: string,
@@ -544,40 +654,49 @@ function hasSufficientEarlyMetadata(metadata: ArticleHeadMetadata): boolean {
 
 export function extractPublisherArticleMetadata(html: string, url: string,
   expectedTitle?: string, head?: ArticleHeadMetadata, identity?: ArticleIdentity): ArticleHeadMetadata {
-  head ??= extractArticleHeadMetadata(html, url, identity);
-  const titles = [head.explicitHeadline, head.ogTitle, head.htmlTitle, expectedTitle]
+  const inspection = inspectArticleHead(html, url, identity);
+  return extractMarkedPublisherMetadata(html, url, { ...inspection, metadata: head ?? inspection.metadata },
+    identity, expectedTitle).metadata;
+}
+
+function extractMarkedPublisherMetadata(html: string, url: string, inspection: HeadInspection,
+  article?: ArticleIdentity, expectedTitle?: string) {
+  const { metadata, identity } = inspection;
+  const titles = [metadata.explicitHeadline, metadata.ogTitle, metadata.htmlTitle, expectedTitle]
     .filter((title): title is string => Boolean(title));
   const webflow = webflowMarkers(html.split(/<\/head\s*>/i, 1)[0] ?? '');
   const document = parse(html, { sourceCodeLocationInfo: webflow });
   const headings: MarkedElement[] = [];
-  const marked = markedArticleMetadata(document, url, titles, headings, identity);
-  const visible = webflow && headings.length === 1
+  const marked = markedArticleMetadata(document, titles, headings, identity);
+  const head = identity.unscoped && marked.rejectedScope
+    ? inspectArticleHead(html, url, article, true).metadata : metadata;
+  const unscoped = identity.unscoped && !marked.rejectedScope;
+  const visible = webflow && unscoped && headings.length === 1
     ? webflowArticleHeader(document, headings[0], url, head, identity) : {};
-  const markedVerified = sameArticle(url, url, identity) ? marked.verifiedHeadline : null;
   const visibleHeadline = headings.length === 1 ? text(markedText(headings[0]!)) : null;
-  const canonicalLink = (html.split(/<body\b/i, 1)[0]?.match(/<link\b[^>]*>/gi) ?? [])
-    .map(metaAttributes).find(attrs => attrs.get('rel')?.toLowerCase() === 'canonical')?.get('href');
-  const matchesCanonical = Boolean(canonicalLink && sameArticle(canonicalLink, url, identity));
-  const verifiedHeadline = visible.verifiedHeadline ?? markedVerified ??
-    (matchesCanonical && visibleHeadline && titles.includes(visibleHeadline) ? visibleHeadline : head.verifiedHeadline);
+  const verifiedHeadline = visible.verifiedHeadline ?? marked.verifiedHeadline ??
+    (unscoped && identity.canonical && visibleHeadline && titles.includes(visibleHeadline)
+      ? visibleHeadline : head.verifiedHeadline);
   const restriction = passwordFormMarker(html) ? 3 : head.restriction ||
     ([visibleHeadline, marked.explicitHeadline].some(protectedHeadline) ? 2 : undefined);
-  const publicArticle = !restriction && Boolean(verifiedHeadline && verifiedHeadline === visibleHeadline &&
+  const publicArticle = !restriction && unscoped && Boolean(verifiedHeadline && verifiedHeadline === visibleHeadline &&
     marked.publicContent);
   const dateConflict = head.publishedAtConflict || !head.publishedAt && marked.publishedAtConflict;
-  return {
+  return { unscopedImages: unscoped, imageScope: marked.imageScope, hasArticleScope: marked.hasArticleScope, metadata: {
     ...head,
     explicitHeadline: visible.explicitHeadline ?? marked.explicitHeadline ?? head.explicitHeadline,
     verifiedHeadline, restriction, publicArticle,
+    ...(marked.rejectedScope ? { identityDiagnostic: 'metadata_identity_conflict' } : {}),
     author: head.author ?? marked.author ?? null,
     ...(dateConflict ? { publishedAtConflict: true } : {}),
     publishedAt: dateConflict ? null : head.publishedAt ?? marked.publishedAt ?? visible.publishedAt ?? null,
     structuredImages: [...(head.structuredImages ?? []), ...(marked.structuredImages ?? [])],
-  };
+  } satisfies ArticleHeadMetadata };
 }
 
 type VisibleOptions = { enabled: true; needAuthor: boolean; needDate: boolean;
-  needImage: boolean; needHeadline: boolean; expectedTitle?: string; verifyAccess?: boolean };
+  needImage: boolean; needHeadline: boolean; expectedTitle?: string; verifyAccess?: boolean;
+  allowLocalCopyMetadata?: boolean };
 
 export function previewImageFromPublisherMetadata(metadata: ArticleHeadMetadata, url: string,
   source: Pick<Source, 'source_key' | 'canonical_domain'>): string | null {
@@ -585,40 +704,52 @@ export function previewImageFromPublisherMetadata(metadata: ArticleHeadMetadata,
     if (!candidate) continue;
     try {
       const raw = decodeHtmlEntities(candidate).trim();
-      const absolute = /^[a-z][a-z\d+.-]*:/i.test(raw) ? raw
-        : raw.startsWith('//') ? 'https:' + raw : new URL(raw, url).href;
       const preview = source.source_key === 'the-guardian'
-        ? guardianRemotePreviewUrl(absolute) : remotePreviewUrl(absolute, source);
+        ? guardianRemotePreviewUrl(new URL(raw, url).href) : remotePreviewUrl(raw, source, url);
       if (preview) return preview;
     } catch { /* Invalid preview URL. */ }
   }
   return null;
 }
 
+function visiblePublisherImage(html: string, url: string, source: Pick<Source,
+  'source_key' | 'canonical_domain' | 'image_policy'>,
+  inspected: Pick<ReturnType<typeof extractMarkedPublisherMetadata>, 'imageScope' | 'hasArticleScope' | 'unscopedImages'>) {
+  if (!inspected.unscopedImages) return null;
+  if (inspected.imageScope) {
+    return extractArticleVisiblePreviewImage(`<article>${serializeOuter(inspected.imageScope)}</article>`,
+      url, source, false, false);
+  }
+  return inspected.hasArticleScope ? null : extractArticleVisiblePreviewImage(html, url, source, false, false);
+}
+
 async function readHtmlHead(response: Response, signal: AbortSignal, url: string,
   source: Pick<Source, 'source_key' | 'canonical_domain' | 'image_policy'>,
-  canonicalUrl: string, options?: VisibleOptions):
+  identity: ArticleIdentity, options?: VisibleOptions):
   Promise<{ metadata: ArticleHeadMetadata; visibleImage: string | null; partialFailure: boolean }> {
   if (!response.body) throw new ScanError('article_head_missing_body');
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
   let bytes = 0;
   let html = '';
-  let head: ArticleHeadMetadata | undefined;
+  let head: HeadInspection | undefined;
   let webflow = false;
   let earlyPrefixAt = 32 * 1024;
-  const identity = { canonicalUrl, source };
   const accessProbeComplete = () => bytes >= 32 * 1024 || /<\/body\s*>/i.test(html);
-  const finish = (head: ArticleHeadMetadata, prefix = '', partialFailure = false) => {
-    const metadata = prefix ? extractPublisherArticleMetadata(prefix, url, options?.expectedTitle, head, identity) : head;
+  const finish = (head: HeadInspection, prefix = '', partialFailure = false) => {
+    const inspected = prefix
+      ? extractMarkedPublisherMetadata(prefix, url, head, identity, options?.expectedTitle)
+      : { metadata: head.metadata, unscopedImages: head.identity.unscoped,
+        imageScope: undefined, hasArticleScope: false };
+    const { metadata, unscopedImages } = inspected;
     if (metadata.restriction) return { metadata, visibleImage: null, partialFailure };
-    if (prefix && source.source_key === 'families-for-clean-air' &&
+    if (unscopedImages && prefix && source.source_key === 'families-for-clean-air' &&
         options?.needDate && options.expectedTitle && !metadata.publishedAt && !metadata.publishedAtConflict) {
       metadata.publishedAt = extractFamiliesForCleanAirPublishedDate(prefix, options.expectedTitle);
     }
     let visibleImage: string | null = null;
-    if (options?.needImage && prefix && !previewImageFromPublisherMetadata(metadata, url, source)) {
-      visibleImage = extractArticleVisiblePreviewImage(prefix, url, source, false, false);
+    if (unscopedImages && options?.needImage && prefix && !previewImageFromPublisherMetadata(metadata, url, source)) {
+      visibleImage = visiblePublisherImage(prefix, url, source, inspected);
       if (!visibleImage && source.source_key === 'dsawsp') {
         visibleImage = extractDsawspArticlePreviewImage(prefix, url, source, false);
       }
@@ -627,15 +758,16 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
   };
   const hasPartial = (metadata: ArticleHeadMetadata): boolean => Boolean(
     metadata.author || metadata.publishedAt || metadata.explicitHeadline || metadata.ogTitle ||
-      metadata.twitterTitle || metadata.htmlTitle || metadata.publisher || previewImageFromPublisherMetadata(metadata, url, source));
+      metadata.twitterTitle || metadata.htmlTitle || metadata.publisher || metadata.restriction ||
+      metadata.identityDiagnostic || previewImageFromPublisherMetadata(metadata, url, source));
   try {
     for (;;) {
       const { value, done } = await reader.read();
       if (done) {
         if (head) return finish(head, html);
         if (options) {
-          const partial = extractArticleHeadMetadata(html, url, identity);
-          if (hasPartial(partial)) return finish(partial);
+          const partial = inspectArticleHead(html, url, identity);
+          if (hasPartial(partial.metadata)) return finish(partial);
         }
         throw new ScanError('article_head_incomplete');
       }
@@ -648,21 +780,23 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
         const headOnly = body ? html.slice(0, body.index) : html;
         if (closingHead && (!body || closingHead.index < body.index)) {
           const htmlHead = html.slice(0, closingHead.index);
-          head = extractArticleHeadMetadata(htmlHead, url, identity);
+          head = inspectArticleHead(htmlHead, url, identity);
+          const fields = head.metadata;
           webflow = Boolean(options && webflowMarkers(htmlHead));
-          if (head.restriction === 3 || !options || !options.verifyAccess && accessProbeComplete() &&
-              (!options.needAuthor || head.author) && (!options.needDate || head.publishedAt) &&
-              (!options.needHeadline || !webflow && head.explicitHeadline) &&
-              (!options.needImage || previewImageFromPublisherMetadata(head, url, source))) return finish(head, html);
+          if (fields.restriction === 3 || !options || !options.verifyAccess && accessProbeComplete() &&
+              (!options.needAuthor || fields.author) && (!options.needDate || fields.publishedAt) &&
+              (!options.needHeadline || !webflow && fields.explicitHeadline) &&
+              (!options.needImage || previewImageFromPublisherMetadata(fields, url, source))) return finish(head, html);
         } else {
-          const metadata = extractArticleHeadMetadata(headOnly, url, identity);
+          const partial = inspectArticleHead(headOnly, url, identity);
           webflow = Boolean(options && webflowMarkers(headOnly));
           if (body && (webflow || options)) {
             // HTML may omit the explicit head end tag before opening the body.
-            head = metadata;
-          } else if (!options && hasSufficientEarlyMetadata(metadata)) return finish(metadata);
+            head = partial;
+          } else if (!options && partial.identity.unscoped &&
+              hasSufficientEarlyMetadata(partial.metadata)) return finish(partial);
           if (body && !head) {
-            if (options && hasPartial(metadata)) return finish(metadata);
+            if (options && hasPartial(partial.metadata)) return finish(partial);
             throw new ScanError('article_head_incomplete');
           }
         }
@@ -678,16 +812,16 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
       }
       if (bytes >= MAX_HEAD_BYTES) {
         if (head) return finish(head, html);
-        const partial = extractArticleHeadMetadata(html, url, identity);
-        if (options && hasPartial(partial)) return finish(partial);
+        const partial = inspectArticleHead(html, url, identity);
+        if (options && hasPartial(partial.metadata)) return finish(partial);
         throw new ScanError('article_head_too_large');
       }
     }
   } catch (error) {
     if (head && options) return finish(head, html, true);
     if (options) {
-      const partial = extractArticleHeadMetadata(html, url, identity);
-      if (hasPartial(partial)) return finish(partial, '', true);
+      const partial = inspectArticleHead(html, url, identity);
+      if (hasPartial(partial.metadata)) return finish(partial, '', true);
     }
     if (error instanceof ScanError) throw error;
     if (signal.aborted) throw new ScanError('article_head_timeout');
@@ -702,7 +836,10 @@ export async function fetchArticleHeadMetadata(article: string | PublisherArticl
   requireAllowedUrl?: (url: string) => Promise<void>, options?: VisibleOptions):
   Promise<ArticleHeadMetadata & { previewUrl: string | null; previewError: string | null;
     checkedAt: string; partialFailure: boolean; recovered: boolean }> {
-  if (source.image_policy !== 'remote_preview' ||
+  // The shared editorial/discovery resolver opts in. Legacy consumers retain
+  // their own permissions, including the social-card description path.
+  if ((source.image_policy !== 'remote_preview' &&
+      !(source.image_policy === 'local_copy_permitted' && options?.allowLocalCopyMetadata)) ||
       ['the-guardian', 'openaq', 'global-action-plan'].includes(source.source_key)) {
     throw new ScanError('article_head_not_permitted');
   }
@@ -716,22 +853,33 @@ export async function fetchArticleHeadMetadata(article: string | PublisherArticl
   } else {
     target = article;
   }
-  return fetchPublisherArticleMetadata(target, source, async (response, requestUrl, signal, recovered) => {
+  return fetchPublisherArticleMetadata(target, source, async (response, requestUrl, signal, recovered, requestedUrl) => {
+    const identity = { canonicalUrl: target.canonical_url, requestedUrl, source };
     const visible = options ?? (recovered ? {
       enabled: true, needImage: true, needAuthor: false, needDate: false, needHeadline: false,
     } as const : undefined);
     const { metadata, visibleImage, partialFailure } = await readHtmlHead(response,
-      signal, requestUrl, source, target.canonical_url, visible);
+      signal, requestUrl, source, identity, visible);
     if (metadata.restriction) return { ...metadata, previewUrl: null, previewError: 'publisher_restriction',
       checkedAt: new Date().toISOString(), partialFailure, recovered };
     const candidates = [metadata.ogImage, metadata.twitterImage, ...(metadata.structuredImages ?? [])]
       .filter((value): value is string => Boolean(value));
     let preview = previewImageFromPublisherMetadata(metadata, requestUrl, source) ?? visibleImage;
-    if (!preview && !options && !recovered) {
-      try { preview = await fetchArticleVisiblePreviewImage(requestUrl, source, fetch, requireAllowedUrl); }
+    const identitySafe = !metadata.identityDiagnostic || metadata.identityDiagnostic === 'metadata_identity_slash_verified';
+    if (!preview && !options && !recovered && identitySafe) {
+      try {
+        preview = await fetchArticleVisiblePreviewImage(requestUrl, source, fetch, requireAllowedUrl,
+          (html, finalUrl) => {
+            const inspection = inspectArticleHead(html, finalUrl, identity);
+            const candidate = extractMarkedPublisherMetadata(html, finalUrl, inspection, identity);
+            if (candidate.metadata.restriction) return null;
+            return previewImageFromPublisherMetadata(candidate.metadata, finalUrl, source) ??
+              visiblePublisherImage(html, finalUrl, source, candidate);
+          });
+      }
       catch { /* Legacy preview caller treats visible image as optional. */ }
     }
-    if (!preview && !options && !recovered && source.source_key === 'dsawsp') {
+    if (!preview && !options && !recovered && identitySafe && source.source_key === 'dsawsp') {
       try {
         preview = await fetchDsawspArticlePreviewImage(requestUrl, source, async (input, init) => {
           if (requireAllowedUrl) await requireAllowedUrl(String(input));
@@ -739,11 +887,24 @@ export async function fetchArticleHeadMetadata(article: string | PublisherArticl
         });
       } catch { /* Publisher-specific visible image is optional. */ }
     }
+    if (preview && isCnaImageCdnUrl(preview) && requireAllowedUrl) {
+      try { await requireAllowedUrl(preview); }
+      catch (error) {
+        if (!(error instanceof HttpError) || !error.message.startsWith('publisher_domain_blocked:')) throw error;
+        return { ...metadata, previewUrl: null, previewError: 'preview_image_domain_blocked',
+          checkedAt: new Date().toISOString(), partialFailure, recovered };
+      }
+    }
     let previewError: string | null = null;
     if (!preview && candidates.length > 0) {
-      try { previewError = `invalid_preview_image_host:${new URL(candidates[0]!).hostname}`; }
+      try {
+        const candidate = new URL(decodeHtmlEntities(candidates[0]!).trim(), requestUrl);
+        previewError = candidate.protocol === 'https:' && !candidate.port &&
+          !candidate.username && !candidate.password
+          ? `invalid_preview_image_host:${candidate.hostname}` : 'invalid_preview_image_url';
+      }
       catch { previewError = 'invalid_preview_image_url'; }
-    } else if (!preview) previewError = 'preview_image_metadata_missing';
+    } else if (!preview && identitySafe) previewError = 'preview_image_metadata_missing';
     return { ...metadata, previewUrl: preview, previewError,
       checkedAt: new Date().toISOString(), partialFailure, recovered };
   }, { requireAllowedUrl });

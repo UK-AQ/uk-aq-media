@@ -1,4 +1,5 @@
-import { remotePreviewUrl, type PublisherDomainIdentity } from './canonical-url';
+import { isCnaImageCdnUrl, remotePreviewUrl, type PublisherDomainIdentity } from './canonical-url';
+import { HttpError } from './http';
 
 export const REMOTE_PREVIEW_IMAGE_HEADERS = {
   Accept: 'image/*',
@@ -36,11 +37,19 @@ function hasExplicitPort(raw: string): boolean {
 // source's existing publisher/CDN allow-list. This permits normal same-publisher image
 // canonicalisation without weakening the remote-preview boundary.
 export async function fetchRemotePreviewImage(imageUrl: string, source: PublisherDomainIdentity,
-  signal: AbortSignal, fetcher: typeof fetch = fetch): Promise<RemotePreviewImageFetchResult> {
+  signal: AbortSignal, fetcher: typeof fetch = fetch,
+  requireAllowedUrl?: (url: string) => Promise<void>): Promise<RemotePreviewImageFetchResult> {
   let requestUrl = remotePreviewUrl(imageUrl, source);
   if (!requestUrl) return { response: null, failure: 'redirect' };
 
   for (let redirects = 0; redirects <= 3; redirects++) {
+    if (isCnaImageCdnUrl(requestUrl) && requireAllowedUrl) {
+      try { await requireAllowedUrl(requestUrl); }
+      catch (error) {
+        if (!(error instanceof HttpError) || !error.message.startsWith('publisher_domain_blocked:')) throw error;
+        return { response: null, failure: 'redirect' };
+      }
+    }
     const result = await requestImage(requestUrl, signal, fetcher);
     if (!result.response || result.failure) return result;
     const response = result.response;
@@ -53,12 +62,7 @@ export async function fetchRemotePreviewImage(imageUrl: string, source: Publishe
       return { response: null, failure: 'redirect' };
     }
 
-    let redirectedUrl: string | null;
-    try {
-      redirectedUrl = remotePreviewUrl(new URL(location, requestUrl).href, source);
-    } catch {
-      redirectedUrl = null;
-    }
+    const redirectedUrl = remotePreviewUrl(location, source, requestUrl);
     await cancel(response);
     if (!redirectedUrl) return { response: null, failure: 'redirect' };
     requestUrl = redirectedUrl;

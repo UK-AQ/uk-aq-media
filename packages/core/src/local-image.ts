@@ -76,9 +76,13 @@ export function localImageObjectKey(articleId: number, image: ValidatedLocalImag
   return `article-images/${articleId}/${image.contentSha256}.${image.extension}`;
 }
 
-export function localCopyPolicyPermitted(identity: LocalImagePolicyIdentity): boolean {
+export function localCopyPermissionsMatch(identity: Omit<LocalImagePolicyIdentity, 'og_image_url'>): boolean {
   return identity.article_image_policy === 'local_copy_permitted' &&
-    identity.source_image_policy === 'local_copy_permitted' && identity.og_image_url !== null;
+    identity.source_image_policy === 'local_copy_permitted';
+}
+
+export function localCopyPolicyPermitted(identity: LocalImagePolicyIdentity): boolean {
+  return localCopyPermissionsMatch(identity) && identity.og_image_url !== null;
 }
 
 export function currentLocalImage(identity: LocalImagePolicyIdentity,

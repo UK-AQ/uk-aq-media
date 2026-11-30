@@ -118,7 +118,8 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     ? value as Record<string, unknown> : undefined;
 }
 
-export function validatePublisherRssConfiguration(source: { source_key: string; [key: string]: unknown }): {
+export function validatePublisherRssConfiguration(source: { source_key: string; [key: string]: unknown },
+  metadataOnly = false): {
   routes: PublisherRssRoute[];
   diagnostics: PublisherRssConfigurationDiagnostic[];
 } {
@@ -136,7 +137,8 @@ export function validatePublisherRssConfiguration(source: { source_key: string; 
     ['review_level', source.review_level === 'standard'],
     ['content_fetch_policy', source.content_fetch_policy === 'discovery_metadata_only'],
     ['ai_content_policy', source.ai_content_policy === expectedAiContentPolicy(source.source_key)],
-    ['image_policy', source.image_policy === 'remote_preview'],
+    ['image_policy', source.image_policy === 'remote_preview' ||
+      metadataOnly && source.image_policy === 'local_copy_permitted'],
     ['search_index_policy', source.search_index_policy === 'metadata_only' ||
       source.search_index_policy === 'feed_body_text'],
   ];
@@ -165,24 +167,25 @@ export function validatePublisherRssConfiguration(source: { source_key: string; 
   return { routes: diagnostics.length ? [] : expected, diagnostics };
 }
 
-function configuredRoute(source: Source, routeKey: string): PublisherRssRoute {
-  const route = validatePublisherRssConfiguration(source).routes.find(route => route.route_key === routeKey);
+function configuredRoute(source: Source, routeKey: string, metadataOnly = false): PublisherRssRoute {
+  const route = validatePublisherRssConfiguration(source, metadataOnly).routes.find(route => route.route_key === routeKey);
   if (!route) throw new ScanError('publisher_rss_config_mismatch');
   return route;
 }
 
-export function configuredPublisherRssRouteKeys(source: Source): string[] {
-  return validatePublisherRssConfiguration(source).routes.map(route => route.route_key);
+export function configuredPublisherRssRouteKeys(source: Source, metadataOnly = false): string[] {
+  return validatePublisherRssConfiguration(source, metadataOnly).routes.map(route => route.route_key);
 }
 
-export async function discoverPublisherRss(source: Source, routeKey: string, fetcher: typeof fetch = fetch): Promise<{
+export async function discoverPublisherRss(source: Source, routeKey: string, fetcher: typeof fetch = fetch,
+  metadataOnly = false): Promise<{
   articles: DiscoveredArticle[]; items_seen: number; items_invalid: number;
 }> {
-  const route = configuredRoute(source, routeKey);
+  const route = configuredRoute(source, routeKey, metadataOnly);
   const allowedRedirect = 'allowed_manual_redirect_url' in route
     ? route.allowed_manual_redirect_url : undefined;
   return parseConfiguredPublisherRssFeed(
-    await readRssFeed(route.url, 'publisher_rss', allowedRedirect, fetcher), source, route);
+    await readRssFeed(route.url, 'publisher_rss', allowedRedirect, fetcher), source, route, metadataOnly);
 }
 
 export async function parsePublisherRssFeed(xml: string, source: Source, routeKey: string): Promise<{
@@ -191,7 +194,8 @@ export async function parsePublisherRssFeed(xml: string, source: Source, routeKe
   return parseConfiguredPublisherRssFeed(xml, source, configuredRoute(source, routeKey));
 }
 
-async function parseConfiguredPublisherRssFeed(xml: string, source: Source, route: PublisherRssRoute) {
+async function parseConfiguredPublisherRssFeed(xml: string, source: Source, route: PublisherRssRoute,
+  metadataOnly = false) {
   const contentEncodedPreviewScanBytes = 'content_encoded_preview_scan_bytes' in route
     ? route.content_encoded_preview_scan_bytes : null;
   const parsed = parseRssItems(xml, route.max_items, {
@@ -199,7 +203,7 @@ async function parseConfiguredPublisherRssFeed(xml: string, source: Source, rout
     ...(contentEncodedPreviewScanBytes === null ? {} : { content_encoded_preview: {
       max_scan_bytes: contentEncodedPreviewScanBytes,
       validate_url: candidate => remotePreviewUrl(candidate, source),
-    } }), retain_content_encoded: source.search_index_policy === 'feed_body_text',
+    } }), retain_content_encoded: !metadataOnly && source.search_index_policy === 'feed_body_text',
   });
   const articles: DiscoveredArticle[] = [];
   let invalid = parsed.items_invalid;
@@ -207,7 +211,7 @@ async function parseConfiguredPublisherRssFeed(xml: string, source: Source, rout
     let canonical: string;
     try { canonical = canonicalizeUrl(item.raw_url, source); }
     catch { invalid++; continue; }
-    const preview = source.image_policy === 'remote_preview' ? [
+    const preview = source.image_policy === 'remote_preview' || metadataOnly && source.image_policy === 'local_copy_permitted' ? [
       ...item.preview_candidates.map(candidate => remotePreviewUrl(candidate.url, source)),
       item.content_encoded_preview_url,
     ].find(Boolean) ?? null : null;

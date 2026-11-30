@@ -1,5 +1,5 @@
 import {
-  publisherHttpsUrl, remotePreviewUrl, type Source,
+  permitsImageMetadata, publisherHttpsUrl, remotePreviewUrl, type Source,
 } from '@uk-aq-media/core';
 import { ScanError } from './rss';
 
@@ -31,8 +31,7 @@ function decodeUrlEntities(value: string): string {
 function permitted(raw: string | null | undefined, articleUrl: string,
   source: PreviewSource): string | null {
   if (!raw) return null;
-  try { return remotePreviewUrl(new URL(decodeUrlEntities(raw.trim()), articleUrl).href, source); }
-  catch { return null; }
+  return remotePreviewUrl(decodeUrlEntities(raw.trim()), source, articleUrl);
 }
 
 function structuredCandidates(value: unknown): string[] {
@@ -182,7 +181,7 @@ function rawPageImage(html: string, articleUrl: string, source: PreviewSource): 
 
 export function extractArticleVisiblePreviewImage(html: string, articleUrl: string,
   source: PreviewSource, allowPageFallback = true, allowStructured = true): string | null {
-  if (source.image_policy !== 'remote_preview') return null;
+  if (!permitsImageMetadata(source.image_policy)) return null;
   return (allowStructured ? jsonLdImage(html, articleUrl, source) : null) ??
     contentImage(html, articleUrl, source, true) ??
     (allowPageFallback
@@ -196,7 +195,9 @@ async function cancel(response: Response): Promise<void> {
 
 export async function fetchArticleVisiblePreviewImage(articleUrl: string,
   source: PreviewSource, fetcher: typeof fetch = fetch,
-  requireAllowedUrl?: (url: string) => Promise<void>): Promise<string | null> {
+  requireAllowedUrl?: (url: string) => Promise<void>,
+  extract = (html: string, url: string, complete: boolean) =>
+    extractArticleVisiblePreviewImage(html, url, source, complete)): Promise<string | null> {
   if (source.image_policy !== 'remote_preview') return null;
   const initial = publisherHttpsUrl(articleUrl, source);
   if (!initial) throw new ScanError('article_visible_image_url_not_permitted');
@@ -258,7 +259,7 @@ export async function fetchArticleVisiblePreviewImage(articleUrl: string,
         const { value, done } = await reader.read();
         if (done) {
           html += decoder.decode();
-          return extractArticleVisiblePreviewImage(html, requestUrl, source, true);
+          return extract(html, requestUrl, true);
         }
         const remaining = MAX_BYTES - bytes;
         const exceedsLimit = value.byteLength > remaining;
@@ -268,10 +269,10 @@ export async function fetchArticleVisiblePreviewImage(articleUrl: string,
 
         // Early return only for structured or semantic article images. The looser page-level
         // fallback waits until the bounded document is complete so site chrome cannot win early.
-        const strongCandidate = extractArticleVisiblePreviewImage(html, requestUrl, source, false);
+        const strongCandidate = extract(html, requestUrl, false);
         if (strongCandidate) return strongCandidate;
         if (exceedsLimit || bytes >= MAX_BYTES) {
-          const fallback = extractArticleVisiblePreviewImage(html, requestUrl, source, true);
+          const fallback = extract(html, requestUrl, true);
           if (fallback) return fallback;
           throw new ScanError('article_visible_image_html_too_large');
         }

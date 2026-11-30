@@ -107,6 +107,13 @@ const webflowPreviewDirectories: Readonly<Record<string, string>> = {
   'uk100.org': '/695fd77a8911373012667194/',
 };
 
+const CNA_IMAGE_HOST = 'dam.mediacorp.sg';
+const CNA_IMAGE_NAMESPACE = '/mediacorp/cna/image/';
+
+export function isCnaImageCdnUrl(url: string): boolean {
+  return new URL(url).hostname === CNA_IMAGE_HOST;
+}
+
 function exactPreviewImageUrl(raw: unknown, hostnames: readonly string[]): string | null {
   if (typeof raw !== 'string' || raw.length > 2048) return null;
   const authority = /^[a-z][a-z\d+.-]*:\/\/([^/?#]*)/i.exec(raw)?.[1];
@@ -120,35 +127,55 @@ function exactPreviewImageUrl(raw: unknown, hostnames: readonly string[]): strin
   } catch { return null; }
 }
 
-export function remotePreviewUrl(raw: unknown, source: PublisherDomainInput): string | null {
-  const publisherUrl = publisherHttpsUrl(raw, source);
+export function remotePreviewUrl(raw: unknown, source: PublisherDomainInput, baseUrl?: string): string | null {
+  if (typeof raw !== 'string' || raw.length > 2048) return null;
+  let candidate = raw;
+  if (baseUrl && !/^[a-z][a-z\d+.-]*:/i.test(raw)) {
+    try { candidate = raw.startsWith('//') ? new URL(baseUrl).protocol + raw : new URL(raw, baseUrl).href; }
+    catch { return null; }
+  }
+  const publisherUrl = publisherHttpsUrl(candidate, source);
   if (publisherUrl || typeof source === 'string') return publisherUrl;
   const domain = normaliseDomain(source.canonical_domain);
   const additionalHostnames = [
     ...(sourcePreviewImageHostnames[source.source_key] ?? []),
     ...(publisherDomainPreviewImageHostnames[domain] ?? []),
   ];
-  const external = exactPreviewImageUrl(raw, additionalHostnames);
+  const external = exactPreviewImageUrl(candidate, additionalHostnames);
+  if (domain === 'channelnewsasia.com') {
+    const cna = exactPreviewImageUrl(candidate, [CNA_IMAGE_HOST]);
+    if (cna) {
+      // Check the original spelling before URL parsing can collapse dot segments.
+      const rawPath = raw.split(/[?#]/, 1)[0]!;
+      const { pathname: path, hash } = new URL(cna);
+      const namespace = path.indexOf(CNA_IMAGE_NAMESPACE);
+      if (!hash && candidate.toLowerCase().startsWith(`https://${CNA_IMAGE_HOST}/`) &&
+          !/[\\\s]|%(?:2e|2f|5c|25)|(?:^|\/)\.{1,2}(?:\/|$)/i.test(rawPath) &&
+          path.startsWith('/image/upload/') && namespace >= '/image/upload'.length &&
+          /[^/]/.test(path.slice(namespace + CNA_IMAGE_NAMESPACE.length))) return candidate;
+      return null;
+    }
+  }
   const webflowDirectory = webflowPreviewDirectories[domain];
   if (webflowDirectory) {
-    const webflow = exactPreviewImageUrl(raw, ['cdn.prod.website-files.com']);
+    const webflow = exactPreviewImageUrl(candidate, ['cdn.prod.website-files.com']);
     if (webflow && new URL(webflow).pathname.startsWith(webflowDirectory)) return webflow;
   }
   // Upgrade only this publisher's exact Squarespace image host and site path.
-  if (domain === 'breathelondon-communities.org' && typeof raw === 'string') {
-    const candidate = exactPreviewImageUrl(raw.replace(/^http:\/\//i, 'https://'),
+  if (domain === 'breathelondon-communities.org') {
+    const staticImage = exactPreviewImageUrl(candidate.replace(/^http:\/\//i, 'https://'),
       ['static1.squarespace.com']);
-    if (candidate && new URL(candidate).pathname.startsWith('/static/67f93e370d213673ed23e496/')) {
-      return candidate;
+    if (staticImage && new URL(staticImage).pathname.startsWith('/static/67f93e370d213673ed23e496/')) {
+      return staticImage;
     }
     // The legacy static host redirects to this exact site-specific CDN path.
-    const redirected = exactPreviewImageUrl(raw, ['images.squarespace-cdn.com']);
+    const redirected = exactPreviewImageUrl(candidate, ['images.squarespace-cdn.com']);
     if (redirected && new URL(redirected).pathname.startsWith('/content/67f93e370d213673ed23e496/')) {
       return redirected;
     }
   }
   if (source.source_key === 'mums-for-lungs') {
-    const squarespace = exactPreviewImageUrl(raw, ['images.squarespace-cdn.com']);
+    const squarespace = exactPreviewImageUrl(candidate, ['images.squarespace-cdn.com']);
     if (!squarespace) return external;
     return new URL(squarespace).pathname.startsWith('/content/v1/60fe62a6c0eb074f99a31664/')
       ? squarespace : null;

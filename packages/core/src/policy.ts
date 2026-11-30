@@ -8,6 +8,12 @@ export const ContentFetchPolicy = z.enum([
 ]);
 export const AiContentPolicy = z.enum(['disabled', 'metadata_only', 'article_body_allowed']);
 export const ImagePolicy = z.enum(['remote_preview', 'blocked', 'local_copy_permitted']);
+
+// This permits acquisition of presentation metadata only.
+export function permitsImageMetadata(sourcePolicy: string, articlePolicy = sourcePolicy): boolean {
+  return sourcePolicy === articlePolicy &&
+    (sourcePolicy === 'remote_preview' || sourcePolicy === 'local_copy_permitted');
+}
 export const SearchIndexPolicy = z.enum(['metadata_only', 'feed_body_text']);
 
 export const DiscoveryRouteSchema = z.object({

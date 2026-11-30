@@ -70,8 +70,9 @@ const UPDATE_DISCOVERY_METADATA_SQL = `
       AND NOT ${metadataEditProtectedSql('media_articles.id', 'author')}
       THEN excluded.author ELSE media_articles.author END,
     og_image_url = CASE
-      WHEN media_articles.og_image_url IS NULL AND excluded.image_policy = 'remote_preview'
-        AND media_articles.image_policy = 'remote_preview'
+      WHEN media_articles.og_image_url IS NULL
+        AND excluded.image_policy IN ('remote_preview', 'local_copy_permitted')
+        AND media_articles.image_policy = excluded.image_policy
         THEN excluded.og_image_url ELSE media_articles.og_image_url END,
     topics_json = CASE WHEN media_articles.topics_json = '[]' AND excluded.topics_json != '[]'
       THEN excluded.topics_json ELSE media_articles.topics_json END,
