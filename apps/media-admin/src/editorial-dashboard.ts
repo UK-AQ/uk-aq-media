@@ -15,7 +15,7 @@ import {
 } from '@uk-aq-media/core';
 import { directPublishState, facebookEligibility } from './direct-publish-eligibility';
 import {
-  admissionDetails, admissionOpenSql, articleAdmission, loadAdmission, loadArticleAcquisition, publisherAdmissionEvidence,
+  admissionApprovalSql, admissionDetails, admissionOpenSql, articleAdmission, loadAdmission, loadArticleAcquisition, publisherAdmissionEvidence,
   recordAdmission, recheckPublisherAdmission,
   configuredCawsIndex, configuredDsawspIndex, configuredNcasRouteKeys,
   configuredGlobalActionPlanIndex, GLOBAL_ACTION_PLAN_SOURCE_KEY,
@@ -498,6 +498,7 @@ async function addReviewEvidence(db: D1Database, rows: Record<string, unknown>[]
 
 async function articleDetail(db: D1Database, id: number, env?: MediaAdminEnv): Promise<Response> {
   const article = await db.prepare(`SELECT a.*, s.name AS source_name,
+      (a.status IN ('pending', 'rejected', 'hidden') AND ${admissionApprovalSql('a.id')}) AS can_approve,
       s.canonical_domain, s.publication_policy AS source_publication_policy,
       s.content_fetch_policy AS source_content_fetch_policy,
       s.ai_content_policy AS source_ai_content_policy,
@@ -606,7 +607,8 @@ async function articleDetail(db: D1Database, id: number, env?: MediaAdminEnv): P
   for (const key of ['local_image_source_url', 'local_image_content_sha256',
     'local_image_content_type', 'local_image_byte_size', 'local_image_acquisition_method',
     'local_image_stored_at']) delete articleResponse[key];
-  return json({ article: { ...articleResponse, admission_hold: admissionHold, local_image: {
+  return json({ article: { ...articleResponse, admission_hold: admissionHold,
+    can_approve: Boolean(article.can_approve) && !admissionHold, local_image: {
       exists: retainedLocalImage,
       content_type: retainedLocalImage ? article.local_image_content_type : null,
       byte_size: retainedLocalImage ? article.local_image_byte_size : null,
@@ -909,13 +911,12 @@ async function listArticles(db: D1Database, search: URLSearchParams): Promise<Re
       a.ai_title_decided_at, a.publisher, a.author,
       a.published_at, a.discovered_at, a.approved_at, a.updated_at, a.status,
       a.revision, a.approval_method, a.approval_author_rule_key, a.og_image_url,
+      (a.status IN ('pending', 'rejected', 'hidden') AND ${admissionApprovalSql('a.id')}) AS can_approve,
       CASE WHEN d.canonical_url_hash IS NOT NULL THEN json_object(
-        'canonical_url_hash', d.canonical_url_hash,
-        'reasons', json(CASE WHEN d.future_at IS NULL THEN '["publisher_restriction"]'
-          WHEN d.restriction = 0 THEN '["future_publication"]'
-          ELSE '["future_publication","publisher_restriction"]' END),
-        'published_at', d.published_at, 'next_recheck_at', d.next_at, 'last_checked_at', d.last_checked_at,
-        'outcome', d.outcome, 'automatic_retries_exhausted', d.outcome = 'exhausted') END AS admission_hold_json,
+        'canonical_url_hash', d.canonical_url_hash, 'future_at', d.future_at, 'restriction', d.restriction,
+        'published_at', d.published_at, 'next_at', d.next_at, 'last_checked_at', d.last_checked_at,
+        'last_result', d.last_result, 'outcome', d.outcome, 'attempts', d.attempts,
+        'released_at', d.released_at) END AS admission_hold_json,
       a.image_policy, s.image_policy AS source_image_policy,
       CASE WHEN possible_duplicate.article_id IS NOT NULL
           AND possible_duplicate.resolved_at IS NULL
@@ -961,7 +962,9 @@ async function listArticles(db: D1Database, search: URLSearchParams): Promise<Re
     const { local_image_source_url: localSourceUrl,
       local_image_content_sha256: localContentSha256, admission_hold_json: admissionHold, ...publicRow } = row;
     return { ...publicRow,
-      admission_hold: typeof admissionHold === 'string' ? JSON.parse(admissionHold) as unknown : null,
+      can_approve: Boolean(row.can_approve),
+      admission_hold: typeof admissionHold === 'string'
+        ? admissionDetails(JSON.parse(admissionHold) as Parameters<typeof admissionDetails>[0]) : null,
       bluesky_latest_status_label: row.bluesky_latest_status === null ? null
         : blueskyPublicationStatusLabel(String(row.bluesky_latest_status), row.bluesky_latest_error_code),
       admin_preview_image_path: hasPermittedPresentationImage({
@@ -2030,10 +2033,11 @@ export async function handleEditorialDashboard(request: Request, env: MediaAdmin
   if (recheck) {
     if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
     const hash = recheck[1]!;
-    await recheckPublisherAdmission(env.MEDIA_DB, hash, { operator: true });
+    const result = await recheckPublisherAdmission(env.MEDIA_DB, hash, { operator: true });
     const row = await loadAdmission(env.MEDIA_DB, hash);
     if (!row) throw new HttpError(404, 'publisher_admission_not_found');
     return json({ admission_hold: admissionDetails(row), released: Boolean(row.released_at),
+      recheck: result,
       article_id: row.held_article_id });
   }
   if (url.pathname === '/admin/articles/lookup') {

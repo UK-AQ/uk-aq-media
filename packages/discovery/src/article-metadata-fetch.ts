@@ -9,11 +9,18 @@ type FetchOptions = {
   requireAllowedUrl?: (url: string) => Promise<void>;
   fetcher?: typeof fetch;
   maxRedirects?: number;
+  revalidate?: boolean;
 };
 
 const TIMEOUT_MS = 10_000;
 const MAX_REDIRECTS = 3;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+export function revalidatePublisherRequest(init: RequestInit): RequestInit {
+  const headers = new Headers(init.headers);
+  headers.set('Cache-Control', 'no-cache');
+  return { ...init, headers, cache: 'no-store' };
+}
 
 function publisherRequestUrl(raw: string, source: PublisherDomain): string | null {
   const permitted = publisherHttpsUrl(raw, source);
@@ -102,9 +109,10 @@ export async function fetchPublisherArticleMetadata<T>(target: PublisherArticleM
       if (recovery) recovery.attempted = true;
       let response: Response;
       try {
-        response = await fetcher(requestUrl, { method: 'GET', redirect: 'manual', signal,
+        const init = { method: 'GET', redirect: 'manual', signal,
           headers: { Accept: 'text/html,application/xhtml+xml',
-            'User-Agent': 'UK-AQ-Media/0.1 (+https://github.com/TEST-uk-aq/uk-aq-media)' } });
+            'User-Agent': 'UK-AQ-Media/0.1 (+https://github.com/TEST-uk-aq/uk-aq-media)' } } as const;
+        response = await fetcher(requestUrl, options.revalidate ? revalidatePublisherRequest(init) : init);
       } catch {
         throw new ScanError(signal.aborted ? 'article_head_timeout' : 'article_head_fetch_failed');
       }
@@ -112,6 +120,10 @@ export async function fetchPublisherArticleMetadata<T>(target: PublisherArticleM
         if (!response.ok) {
           await cancelBody(response);
           throw new ScanError(`article_head_http_${response.status}`);
+        }
+        if (options.revalidate && response.headers.get('cf-mitigated')?.toLowerCase() === 'challenge') {
+          await cancelBody(response);
+          throw new ScanError('article_head_access_challenge');
         }
         const type = response.headers.get('Content-Type')?.split(';', 1)[0]?.trim().toLowerCase();
         if (type !== 'text/html' && type !== 'application/xhtml+xml') {

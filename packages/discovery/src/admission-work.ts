@@ -6,12 +6,15 @@ import {
 } from '@uk-aq-media/core';
 import { ADMISSION_TABLE as table, loadArticleAcquisition, type AdmissionRow } from './admission-state';
 import { protectedHeadline, publisherAdmissionEvidence } from './admission-evidence';
-import { metadataEditProtectedSql, seedArticleMetadataWork } from './article-metadata-work';
+import { metadataEditProtectedSql, metadataWorkSourceEligible, resumeReleasedArticleMetadataWork,
+  seedArticleMetadataWork } from './article-metadata-work';
+import { revalidatePublisherRequest } from './article-metadata-fetch';
 import { configuredGuardianRouteKeys, discoverGuardian } from './guardian';
 import { publisherDiscoveryRouteConfigured, publisherDiscoveryRules, mediaDeterministicRelevanceFilter } from './index';
 import { persistArticle, persistDiscoveryEvidence, persistPossibleDuplicateHold } from './persistence';
 import { resolvePublisherMetadata, publisherRssMetadata, permitsPublisherHtml,
   type PublisherMetadata } from './publisher-metadata';
+import { ScanError } from './rss';
 
 const HOUR = 3_600_000;
 const LEASE_MS = 5 * 60_000;
@@ -39,6 +42,7 @@ export async function schedulePublisherAdmission(db: D1Database, queue: Queue<un
 type HeldArticle = {
   id: number; revision: number; status: string; source_key: string; title: string;
   author: string | null; published_at: string | null; og_image_url: string | null;
+  display_title: string | null; display_title_origin: string | null;
   protected_title: number; protected_author: number; protected_date: number; image_policy: string;
 };
 
@@ -75,7 +79,7 @@ async function checkPublisher(db: D1Database, row: AdmissionRow, source: Source,
     if (!route || articleImagePolicy !== 'remote_preview') throw new Error('admission_listing_route_unavailable');
     const feed = await discoverGuardian(source, route, async (input, init) => {
       await allow(String(input));
-      return fetch(input, init);
+      return fetch(input, revalidatePublisherRequest(init ?? {}));
     });
     const match = publisherRssMetadata(row.canonical_url, source.name, feed.articles, now);
     if (match) return { ...match, first_party_listing: true };
@@ -85,28 +89,26 @@ async function checkPublisher(db: D1Database, row: AdmissionRow, source: Source,
   if (listingMetadata && (listingMetadata.publisher_restriction ||
       (!permitted || !permitsPublisherHtml(source)) && row.restriction < 3)) return listingMetadata;
   if (!permitted) throw new Error('article_head_not_permitted');
-  try {
-    const live = await resolvePublisherMetadata(db, articleId, row, source, {
-      title: listing?.title ?? row.headline, author: null, published_at: null, image_url: null,
-      fresh: true, verifyAccess: row.restriction > 0,
-    }, url => targets.push(url));
-    if (!listingMetadata || live.publisher_restriction || live.public_article) return live;
-    if (live.published_at_conflict ||
-        live.published_at && listingMetadata.published_at && live.published_at !== listingMetadata.published_at) {
-      return { ...listingMetadata, published_at: null, published_at_conflict: true };
-    }
-    return { ...listingMetadata, published_at: live.published_at ?? listingMetadata.published_at,
-      author: live.author ?? listingMetadata.author, image_url: live.image_url ?? listingMetadata.image_url };
-  } catch (error) {
-    if (listingMetadata && row.restriction < 3 &&
-        !(error instanceof Error && error.message.startsWith('publisher_domain_blocked:'))) return listingMetadata;
-    throw error;
-  }
+  const current = await resolvePublisherMetadata(db, articleId, row, source, {
+    title: listing?.title ?? row.headline, author: null, published_at: null, image_url: null,
+    fresh: true, verifyAccess: row.restriction > 0, revalidate: true, admissionRecheck: true,
+  }, url => targets.push(url));
+  if (!listingMetadata || !current.public_article) return current;
+  return { ...current, published_at: current.published_at ?? listingMetadata.published_at,
+    author: current.author ?? listingMetadata.author, image_url: current.image_url ?? listingMetadata.image_url };
+}
+
+type RecheckResult = { status: 'checked' | 'skipped'; result: string };
+
+function observedDeferral(evidence: ReturnType<typeof publisherAdmissionEvidence>): string {
+  return evidence.restriction === 3 ? 'password_required' :
+    evidence.restriction === 2 ? 'protected_headline' :
+    evidence.restriction === 1 ? 'provider_headline' : 'future_publication';
 }
 
 export async function recheckPublisherAdmission(db: D1Database, hash: string,
   options: { operator?: boolean; listing?: DiscoveredArticle;
-    provenance?: Pick<AdmissionRow, 'source_key' | 'provider_key' | 'route_key'> } = {}): Promise<void> {
+    provenance?: Pick<AdmissionRow, 'source_key' | 'provider_key' | 'route_key'> } = {}): Promise<RecheckResult> {
   const started = Date.now();
   const now = iso(started);
   const token = crypto.randomUUID();
@@ -123,11 +125,30 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
     RETURNING *`).bind(token, iso(started + LEASE_MS), signature, hash, now, signature, now,
       Number(Boolean(options.operator)), iso(started - LEASE_MS), signature, signature)
     .first<AdmissionRow>();
-  if (!row) return;
-  if (row.reconcile_pending) { await reconcileRelease(db, hash, token); return; }
+  if (!row) {
+    const current = options.operator ? await db.prepare(`SELECT released_at, lease_until, outcome FROM ${table}
+      WHERE canonical_url_hash = ?`).bind(hash).first<Pick<AdmissionRow, 'released_at' | 'lease_until' | 'outcome'>>() : null;
+    const result = current?.released_at ? 'already_released' :
+      current?.outcome === 'approved_anomaly' ? 'not_available' :
+      current?.lease_until && current.lease_until > now ? 'in_progress' : current ? 'cooldown' : 'not_due';
+    return { status: 'skipped', result };
+  }
+  async function reconcileCommittedRelease(): Promise<void> {
+    try { await reconcileRelease(db, hash, token); }
+    catch (error) {
+      // The release and edits have committed. Leave downstream work due for the queue.
+      if (!options.operator) throw error;
+      console.warn(JSON.stringify({ event: 'publisher_admission_reconciliation_pending' }));
+    }
+  }
+  if (row.reconcile_pending) {
+    await reconcileCommittedRelease();
+    return { status: 'skipped', result: 'already_released' };
+  }
 
   const atBoundary = !row.future_at || row.future_at <= now;
-  async function defer(outcome: string, evidence?: ReturnType<typeof publisherAdmissionEvidence>) {
+  async function defer(outcome: string, result = outcome, evidence?: ReturnType<typeof publisherAdmissionEvidence>):
+    Promise<RecheckResult> {
     const future = evidence?.date ? evidence.futureAt : row!.future_at;
     const anchor = evidence?.futureAt && evidence.futureAt !== row!.future_at
       ? evidence.futureAt : row!.retry_anchor_at ?? now;
@@ -139,14 +160,16 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
     const next = future && future > now ? future :
       options.operator || options.listing ? row!.next_at : withinHorizon ? nextRetry : null;
     const state = next === null && outcome !== 'approved_anomaly' ? 'exhausted' : outcome;
-    await db.prepare(`UPDATE ${table} SET published_at = coalesce(?, published_at), future_at = ?,
+    const saved = await db.prepare(`UPDATE ${table} SET published_at = coalesce(?, published_at), future_at = ?,
       restriction = max(restriction, ?), attempts = ?, retry_anchor_at = ?, next_at = ?,
       last_checked_at = ?, last_seen_at = CASE WHEN ? = 1 THEN max(last_seen_at, ?) ELSE last_seen_at END,
       outcome = ?, last_result = ?, lease_token = NULL, lease_until = NULL
       WHERE canonical_url_hash = ? AND lease_token = ?`)
       .bind(evidence?.date ?? null, future, evidence?.restriction ?? 0, attempts, anchor,
-        outcome === 'approved_anomaly' ? null : next, now, Number(Boolean(evidence)), now, state, outcome, hash, token).run();
-    console.info(JSON.stringify({ event: 'publisher_admission_recheck', outcome: state }));
+        outcome === 'approved_anomaly' ? null : next, now, Number(Boolean(evidence)), now, state, result, hash, token).run();
+    if (!saved.meta.changes) return { status: 'skipped', result: 'concurrent_change' };
+    console.info(JSON.stringify({ event: 'publisher_admission_recheck', outcome: state, result }));
+    return { status: 'checked', result };
   }
 
   const allowed = async (targets: string[]) => db.prepare(`SELECT ${publisherAdmissionSql(targets)} AS allowed`)
@@ -154,16 +177,18 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
   try {
     if (!options.operator && !options.listing && row.retry_anchor_at &&
         started > Date.parse(row.retry_anchor_at) + HORIZON_MS) {
-      await defer('retry_horizon_elapsed');
-      return;
+      await db.prepare(`UPDATE ${table} SET outcome = 'exhausted', next_at = NULL,
+        lease_token = NULL, lease_until = NULL WHERE canonical_url_hash = ? AND lease_token = ?`)
+        .bind(hash, token).run();
+      return { status: 'skipped', result: 'retry_horizon_elapsed' };
     }
     const existing = await db.prepare(`SELECT a.id, a.revision, a.status, a.source_key, a.title, a.author,
-      a.published_at, a.og_image_url, a.image_policy,
+      a.published_at, a.og_image_url, a.image_policy, a.display_title, a.display_title_origin,
       ${metadataEditProtectedSql('a.id', 'original-title')} AS protected_title,
       ${metadataEditProtectedSql('a.id', 'author')} AS protected_author,
       ${metadataEditProtectedSql('a.id', 'published-at')} AS protected_date
       FROM media_articles a WHERE a.canonical_url_hash = ?`).bind(hash).first<HeldArticle>();
-    if (existing?.status === 'approved') { await defer('approved_anomaly'); return; }
+    if (existing?.status === 'approved') return await defer('approved_anomaly');
     const observedDiscovery = options.provenance && (!existing || existing.source_key === options.provenance.source_key)
       ? options.provenance : row;
     const acquisition = existing ? await loadArticleAcquisition(db, existing.id) : null;
@@ -191,40 +216,55 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
         manual) ||
         !publisherHttpsUrl(row.original_url, source) ||
         canonicalizeUrl(row.original_url, source) !== row.canonical_url || !await allowed(targets)) {
-      await defer('source_ineligible');
-      return;
+      return await defer('source_ineligible');
     }
     const authorRules = source.source_key === 'the-guardian'
       ? await loadAuthorRules(db, source.source_key) : [];
     if (discovery.provider_key.startsWith('publisher_') &&
         !publisherDiscoveryRouteConfigured(source, discovery.route_key, authorRules) ||
         gdelt && !await db.prepare(`SELECT ${gdeltEligible} AS eligible`).bind(hash).first<number>('eligible')) {
-      await defer('source_ineligible');
-      return;
+      return await defer('source_ineligible');
     }
     if (!atBoundary && !options.operator && !options.listing?.published_at) {
-      await defer('future_publication');
-      return;
+      return await defer('future_publication');
     }
     const listingEvidence = options.listing && publisherAdmissionEvidence(options.listing, true, now);
-    if (listingEvidence?.deferred) { await defer('still_deferred', listingEvidence); return; }
+    if (listingEvidence?.deferred) return await defer('still_deferred', observedDeferral(listingEvidence), listingEvidence);
     // A listing correction can move the boundary without an early article fetch.
     const beforeBoundaryListing = !atBoundary && !options.operator && options.listing
       ? publisherRssMetadata(row.canonical_url, source.name, [options.listing], now) : null;
-    const metadata = beforeBoundaryListing ? { ...beforeBoundaryListing, first_party_listing: true }
-      : await checkPublisher(db, { ...row, ...discovery }, source, existing?.id ?? null,
-        existing?.image_policy ?? source.image_policy, options.listing, targets);
-    if (!metadata) { await defer('verification_unavailable'); return; }
+    let metadata: PublisherMetadata;
+    try {
+      metadata = beforeBoundaryListing ? { ...beforeBoundaryListing, first_party_listing: true }
+        : await checkPublisher(db, { ...row, ...discovery }, source, existing?.id ?? null,
+          existing?.image_policy ?? source.image_policy, options.listing, targets);
+    } catch (error) {
+      const code = error instanceof ScanError ? error.code : error instanceof Error ? error.message : '';
+      const result = code === 'article_head_not_permitted' || code === 'admission_listing_route_unavailable' ||
+          code.startsWith('publisher_domain_blocked:') ? 'source_ineligible' :
+        code.startsWith('article_head_redirect_') || code === 'admission_listing_no_longer_contains_article' ||
+          code === 'metadata_rss_article_not_found' ? 'identity_unverified' : 'retrieval_failed';
+      return await defer('failed', result);
+    }
+    if (metadata.identity_diagnostic && metadata.identity_diagnostic !== 'metadata_identity_slash_verified') {
+      return await defer('verification_unavailable', 'identity_unverified');
+    }
     const verifiedHeadline = metadata.verified_headline ??
       (metadata.first_party_listing ? metadata.title : null);
     const evidence = publisherAdmissionEvidence({ title: verifiedHeadline,
       published_at: metadata.published_at, publisher_restriction: metadata.publisher_restriction }, true, now);
-    if (evidence.deferred) { await defer('still_deferred', evidence); return; }
-    if (metadata.partial_failure || metadata.published_at_conflict ||
-        !atBoundary && !evidence.date || !verifiedHeadline ||
-        row.restriction === 3 && !metadata.public_article) {
-      await defer('verification_unavailable');
-      return;
+    if (evidence.deferred) return await defer('still_deferred', observedDeferral(evidence), evidence);
+    if (metadata.published_at_conflict || !atBoundary && !evidence.date) {
+      return await defer('verification_unavailable',
+        metadata.published_at_conflict ? 'publication_date_conflict' : 'publication_date_unverified');
+    }
+    if (row.restriction && !metadata.public_article && (row.restriction === 3 || !metadata.first_party_listing)) {
+      return await defer('verification_unavailable',
+        metadata.partial_failure ? 'retrieval_failed' :
+          metadata.access_identity_verified === false ? 'identity_unverified' : 'public_content_unverified');
+    }
+    if (!verifiedHeadline || metadata.partial_failure && !metadata.public_article) {
+      return await defer('verification_unavailable', metadata.partial_failure ? 'retrieval_failed' : 'headline_unverified');
     }
     const article: DiscoveredArticle = { canonical_url: row.canonical_url, original_url: row.original_url,
       canonical_url_hash: hash, publisher: source.name, title: verifiedHeadline, author: metadata.author,
@@ -235,13 +275,15 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
     const rules: AuthorRule[] | null = manual ? [] : gdelt
       ? mediaDeterministicRelevanceFilter.evaluate({ ...article, categories: [] }).relevant ? [] : null
       : publisherDiscoveryRules(source, discovery.route_key, article, authorRules);
-    if (!rules) { await defer('source_ineligible'); return; }
+    if (!rules) return await defer('source_ineligible');
 
     const storedDate = existing?.published_at;
     const repairTitle = existing?.status === 'pending' && !existing.protected_title && protectedHeadline(existing.title);
+    const repairDisplayTitle = existing?.display_title_origin === 'publisher' && protectedHeadline(existing.display_title);
     const edits = existing?.status === 'pending' ? {
       title: repairTitle ? article.title : existing.title,
-      published_at: storedDate ?? (existing.protected_date ? null : article.published_at),
+      display_title: repairDisplayTitle ? null : existing.display_title,
+      published_at: storedDate ?? (existing.protected_date ? null : evidence.date),
       author: existing.author ?? (existing.protected_author ? null : article.author),
       image: existing.og_image_url ?? (permitsImageMetadata(source.image_policy, existing.image_policy)
         ? article.preview_url : null),
@@ -251,7 +293,7 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
     const mutation = `publisher-admission:${token}`;
     const sourceGuard = configured ? `EXISTS (SELECT 1 FROM media_sources s WHERE s.source_key = ?
       AND s.retired_at IS NULL AND s.enabled = ? AND s.image_policy = ? AND s.publication_policy = ?
-      AND s.canonical_domain = ? AND s.review_level = ?)`
+      AND s.canonical_domain = ? AND s.review_level = ? AND s.content_fetch_policy = ?)`
       : 'NOT EXISTS (SELECT 1 FROM media_sources WHERE source_key = ?)';
     const release = db.prepare(`UPDATE ${table} SET released_at = ?, outcome = 'released',
       last_checked_at = ?, last_seen_at = max(last_seen_at, ?), last_result = 'released',
@@ -270,7 +312,7 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
         edits?.published_at ?? storedDate ?? null, iso(started + LEASE_MS),
         existing?.id ?? null, hash, token, source.source_key,
         ...(configured ? [Number(source.enabled), source.image_policy, source.publication_policy,
-          source.canonical_domain, source.review_level] : []),
+          source.canonical_domain, source.review_level, source.content_fetch_policy] : []),
         ...(gdelt ? [hash] : []), existing?.id ?? null, hash, existing?.id ?? null, existing?.status ?? null, existing?.revision ?? null,
         existing?.source_key ?? null, existing?.image_policy ?? null, existing?.title ?? null,
         existing?.author ?? null, storedDate ?? null, existing?.og_image_url ?? null);
@@ -278,12 +320,15 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
     const released = `EXISTS (SELECT 1 FROM ${table} d WHERE d.canonical_url_hash = ?
       AND d.lease_token = ? AND d.released_at IS NOT NULL)`;
     if (existing && edits && (edits.title !== existing.title || edits.author !== existing.author ||
-      edits.published_at !== existing.published_at || edits.image !== existing.og_image_url)) {
+      edits.published_at !== existing.published_at || edits.image !== existing.og_image_url ||
+      edits.display_title !== existing.display_title)) {
       statements.push(db.prepare(`UPDATE media_articles SET title = ?, author = ?, published_at = ?,
+        display_title = ?, display_title_origin = CASE WHEN ? THEN NULL ELSE display_title_origin END,
         preview_metadata_checked_at = CASE WHEN og_image_url IS NULL AND ? IS NOT NULL THEN ?
           ELSE preview_metadata_checked_at END,
         og_image_url = ?, revision = revision + 1, mutation_key = ?, updated_at = ?
-        WHERE id = ? AND ${released}`).bind(edits.title, edits.author, edits.published_at, edits.image,
+        WHERE id = ? AND ${released}`).bind(edits.title, edits.author, edits.published_at,
+          edits.display_title, Number(repairDisplayTitle), edits.image,
           now, edits.image, mutation, now, existing.id, hash, token),
       db.prepare(`INSERT INTO media_article_events
         (event_key, article_id, event_type, actor_type, from_status, to_status, revision, created_at, metadata_json)
@@ -292,7 +337,11 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
         .bind(mutation, now, JSON.stringify({ field: 'publisher_admission_release',
           verified_publication_date: evidence.date,
           before: { title: existing.title, author: existing.author, published_at: existing.published_at,
-            image: existing.og_image_url }, after: edits }), existing.id, mutation));
+            display_title: existing.display_title, image: existing.og_image_url }, after: edits }), existing.id, mutation));
+    }
+    if (existing && edits && metadataWorkSourceEligible(source, existing.image_policy) &&
+        (!edits.image || !edits.author && !existing.protected_author || !edits.published_at && !existing.protected_date)) {
+      statements.push(resumeReleasedArticleMetadataWork(db, existing.id, hash, token, now));
     }
     if (!existing && !manual) {
       const approvalKey = rules.some(rule => rule.publication_policy === 'auto_approve')
@@ -313,11 +362,11 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
       }
     }
     const [committed] = await db.batch(statements);
-    if (!committed?.results.length) { await defer('concurrent_change'); return; }
+    if (!committed?.results.length) return await defer('concurrent_change');
   } catch {
-    await defer('failed');
-    return;
+    return await defer('failed');
   }
   console.info(JSON.stringify({ event: 'publisher_admission_recheck', outcome: 'released' }));
-  await reconcileRelease(db, hash, token);
+  await reconcileCommittedRelease();
+  return { status: 'checked', result: 'released' };
 }

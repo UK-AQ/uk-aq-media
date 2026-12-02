@@ -1,9 +1,9 @@
 import { protectedHeadline, type PublisherRestriction } from './admission-evidence';
 import { HttpError, loadSource, normaliseArticleAuthorForStorage, permitsImageMetadata,
   requirePublisherDomainAllowed, type DiscoveredArticle, type Source } from '@uk-aq-media/core';
-import { fetchArticleHeadMetadata, normaliseMetadataText, publisherPublicationDate,
+import { fetchArticleHeadMetadata, normaliseMetadataText, normalisePublisherHeadline, publisherPublicationDate,
   type MetadataIdentityDiagnostic } from './article-head-metadata';
-import type { PublisherArticleMetadataTarget } from './article-metadata-fetch';
+import { revalidatePublisherRequest, type PublisherArticleMetadataTarget } from './article-metadata-fetch';
 import { configuredPublisherRssRouteKeys, discoverPublisherRss } from './publisher-rss';
 import { ScanError } from './rss';
 import { fetchFamiliesForCleanAirPublishedDate } from './families-for-clean-air-date';
@@ -28,16 +28,7 @@ export function verifiedPublisherName(source: Publisher, nativeName?: string | n
   return native && !hostnamePublisherLabel(native) ? native : null;
 }
 
-export function normalisePublisherHeadline(title: string, publisher: string | null,
-  explicitHeadline?: string | null): string {
-  const headline = normaliseMetadataText(title);
-  if (!publisher || explicitHeadline === headline || !headline.endsWith(publisher)) return headline;
-  const prefix = headline.slice(0, -publisher.length);
-  const separator = /(?: +[-–—] +| *\| *|: +)$/.exec(prefix);
-  if (!separator) return headline;
-  const remaining = prefix.slice(0, separator.index).trimEnd();
-  return remaining && !/[|:–—]$/.test(remaining) ? remaining : headline;
-}
+export { normalisePublisherHeadline };
 
 export function verifiedPublisherHeadline(title: string, publisher: string | null,
   explicitHeadline?: string | null, canonicalHeadline?: string | null): string {
@@ -58,11 +49,13 @@ export async function resolvePublisherHeadMetadata(article: string | PublisherAr
   source: Publisher & Pick<Source, 'image_policy'>,
   requireAllowedUrl: (url: string) => Promise<void>,
   existing?: { title: string; author: string | null; published_at: string | null;
-    image_url: string | null; display_title?: string | null; fresh?: boolean; verifyAccess?: boolean }) {
+    image_url: string | null; display_title?: string | null; fresh?: boolean; verifyAccess?: boolean;
+    revalidate?: boolean; admissionRecheck?: boolean }) {
   const metadata = await fetchArticleHeadMetadata(article, source, requireAllowedUrl, {
     enabled: true, needAuthor: !existing?.author, needDate: !existing?.published_at,
     needImage: !existing?.image_url, needHeadline: !existing || Boolean(existing.fresh),
     expectedTitle: existing?.title, verifyAccess: existing?.verifyAccess, allowLocalCopyMetadata: true,
+    revalidate: existing?.revalidate, admissionDates: existing?.admissionRecheck,
   });
   const publisher = verifiedPublisherName(source, metadata.publisher);
   const headlinePublisher = /^(?:discovered-publisher-|manual-)/.test(source.source_key)
@@ -85,7 +78,8 @@ export async function resolvePublisherHeadMetadata(article: string | PublisherAr
     provider_headlines: [metadata.ogTitle, metadata.twitterTitle, metadata.htmlTitle]
       .filter((value): value is string => Boolean(value)),
     publisher_restriction: metadata.restriction,
-    public_article: metadata.publicArticle && !metadata.partialFailure,
+    public_article: metadata.publicArticle,
+    access_identity_verified: metadata.accessIdentityVerified,
     compact_title: metadata.restriction ? null : compact,
     author: metadata.restriction || technicalByline ? null : normaliseArticleAuthorForStorage(author, publisher ?? source.name),
     published_at: publisherPublicationDate(metadata.publishedAt),
@@ -121,6 +115,7 @@ export type PublisherMetadata = {
   partial_failure?: boolean;
   publisher_restriction?: PublisherRestriction;
   public_article?: boolean;
+  access_identity_verified?: boolean;
   first_party_listing?: boolean;
   published_at_conflict?: boolean;
   identity_diagnostic?: MetadataIdentityDiagnostic;
@@ -161,7 +156,7 @@ export async function resolvePublisherMetadata(db: D1Database, articleId: number
       try {
         const { articles } = await discoverPublisherRss(configured, route, async (input, init) => {
           await allow(String(input));
-          return fetch(input, init);
+          return fetch(input, existing?.revalidate ? revalidatePublisherRequest(init ?? {}) : init);
         }, true);
         const metadata = publisherRssMetadata(canonicalUrl, source.name, articles, new Date().toISOString());
         if (!metadata) continue;
@@ -196,7 +191,8 @@ export async function resolvePublisherMetadata(db: D1Database, articleId: number
   if (!permitsPublisherHtml(source)) throw new ScanError('article_head_not_permitted');
   try {
     const { recovered, published_at_conflict, ...metadata } = await resolvePublisherHeadMetadata(article, source, allow, existing);
-    if (!metadata.publisher_restriction && !recovered && source.source_key === 'families-for-clean-air' && !metadata.published_at &&
+    if (!existing?.admissionRecheck && !metadata.publisher_restriction && !recovered &&
+        source.source_key === 'families-for-clean-air' && !metadata.published_at &&
         (!metadata.identity_diagnostic || metadata.identity_diagnostic === 'metadata_identity_slash_verified') &&
         !published_at_conflict && !existing?.published_at && (existing?.title || metadata.title) &&
         !new URL(canonicalUrl).pathname.startsWith('/news/')) {
@@ -213,7 +209,7 @@ export async function resolvePublisherMetadata(db: D1Database, articleId: number
     }
     return { ...metadata, published_at_conflict };
   } catch (error) {
-    if (source.source_key !== 'sky-news' || !(error instanceof ScanError) ||
+    if (existing?.verifyAccess || source.source_key !== 'sky-news' || !(error instanceof ScanError) ||
         error.code !== 'article_head_http_403') throw error;
     const configured = await loadSource(db, 'sky-news');
     if (!configured?.enabled) throw error;

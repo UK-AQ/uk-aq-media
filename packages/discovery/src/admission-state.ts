@@ -29,7 +29,10 @@ export async function loadAdmission(db: D1Database, hash: string): Promise<Admis
     .bind(hash).first<AdmissionRow>();
 }
 
-export function admissionDetails(row: AdmissionRow | null) {
+type AdmissionSummary = Pick<AdmissionRow, 'canonical_url_hash' | 'future_at' | 'restriction' |
+  'published_at' | 'next_at' | 'last_checked_at' | 'last_result' | 'outcome' | 'released_at' | 'attempts'>;
+
+export function admissionDetails(row: AdmissionSummary | null) {
   if (!row || row.released_at) return null;
   return { canonical_url_hash: row.canonical_url_hash,
     reasons: [...(row.future_at ? ['future_publication'] : []),
@@ -38,6 +41,7 @@ export function admissionDetails(row: AdmissionRow | null) {
     published_at: row.published_at, next_recheck_at: row.next_at,
     last_checked_at: row.last_checked_at, outcome: row.outcome, last_result: row.last_result,
     automatic_retries_exhausted: row.outcome === 'exhausted',
+    manual_recheck_available: row.outcome !== 'approved_anomaly',
     attempts: row.attempts,
   };
 }
@@ -130,6 +134,8 @@ export function recordAdmission(db: D1Database, source: Pick<Source, 'source_key
           excluded.retry_anchor_at) ELSE excluded.retry_anchor_at END ELSE ${d}.retry_anchor_at END,
       outcome = CASE WHEN excluded.outcome = 'approved_anomaly' THEN excluded.outcome
         WHEN ${newEvidence} THEN 'deferred' ELSE ${d}.outcome END,
+      last_result = CASE WHEN ${d}.released_at IS NOT NULL THEN NULL ELSE ${d}.last_result END,
+      last_checked_at = CASE WHEN ${d}.released_at IS NOT NULL THEN NULL ELSE ${d}.last_checked_at END,
       released_at = NULL
     WHERE excluded.last_seen_at >= ${d}.last_seen_at
       AND NOT (${d}.released_at IS NOT NULL AND ? = 0 AND excluded.restriction = 1)
@@ -187,7 +193,7 @@ export async function articleAdmissions(db: D1Database, ids: number[]) {
       restriction_evidence: !evidence.restriction ? null : firstParty ? 'publisher_headline' : 'provider_headline',
       published_at: evidence.date, next_recheck_at: null, last_checked_at: null,
       outcome: article.status === 'approved' ? 'approved_anomaly' : 'source_ineligible',
-      last_result: null, automatic_retries_exhausted: false, attempts: 0,
+      last_result: null, automatic_retries_exhausted: false, manual_recheck_available: false, attempts: 0,
     });
   }
   if (statements.length) {
@@ -212,7 +218,9 @@ export async function admissionDiagnostics(db: D1Database) {
     count('released_at IS NULL AND next_at <= ?', now.toISOString()),
     count("outcome = 'released' AND last_checked_at >= ?", since),
     count("outcome = 'exhausted'"),
-    count("last_result IN ('failed', 'verification_unavailable') AND last_checked_at >= ?", since),
+    count(`last_result IN ('failed', 'verification_unavailable', 'retrieval_failed', 'identity_unverified',
+      'public_content_unverified', 'headline_unverified', 'publication_date_conflict', 'publication_date_unverified')
+      AND last_checked_at >= ?`, since),
     count("outcome = 'approved_anomaly'"),
     db.prepare(`SELECT held_article_id AS article_id
       FROM ${ADMISSION_TABLE} WHERE outcome = 'approved_anomaly' AND held_article_id IS NOT NULL

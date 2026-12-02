@@ -1,4 +1,4 @@
-import { admissionOpenSql, loadArticleAcquisition, recordAdmission } from './admission-state';
+import { ADMISSION_TABLE, admissionApprovalSql, admissionOpenSql, loadArticleAcquisition, recordAdmission } from './admission-state';
 import { publisherAdmissionEvidence } from './admission-evidence';
 import {
   indexSyndicationHashes, loadSource, permitsImageMetadata, publisherAdmissionSql,
@@ -79,6 +79,17 @@ export function seedArticleMetadataWork(db: D1Database, rows: WorkSeed[], now: s
     .bind(now, nextRetry(1, Date.parse(now)), now, now, JSON.stringify(rows), Number(publishedByGdelt));
 }
 
+export function resumeReleasedArticleMetadataWork(db: D1Database, articleId: number, hash: string, token: string,
+  now: string): D1PreparedStatement {
+  return db.prepare(`INSERT INTO media_article_metadata_work (article_id, status, attempts, next_at, normalise_new_title)
+    SELECT ?, 'pending', 0, ?, 0 FROM ${ADMISSION_TABLE}
+    WHERE canonical_url_hash = ? AND lease_token = ? AND released_at IS NOT NULL
+    ON CONFLICT(article_id) DO UPDATE SET status = 'pending', attempts = 0, next_at = excluded.next_at,
+      normalise_new_title = 0, checked_at = NULL
+    WHERE media_article_metadata_work.reconcile_pending = 0 AND media_article_metadata_work.lease_token IS NULL
+      AND media_article_metadata_work.next_at IS NULL`).bind(articleId, now, hash, token);
+}
+
 export function metadataWorkSourceEligible(source: Pick<Source,
   'source_key' | 'enabled' | 'discovery_method' | 'publication_policy' | 'image_policy'>,
   articlePolicy: string): boolean {
@@ -108,6 +119,7 @@ type Article = {
   published_at: string | null; og_image_url: string | null; display_title: string | null;
   protection_title: number; protection_author: number; protection_date: number;
   gdelt_title: string | null; topics_json: string; source_updated_at: string | null;
+  admission_open: number; publisher_released: number;
 };
 
 async function finishReconciliation(db: D1Database, row: Article, token: string,
@@ -147,6 +159,9 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
     ${metadataEditProtectedSql('a.id', 'original-title')} AS protection_title,
     ${metadataEditProtectedSql('a.id', 'author')} AS protection_author,
     ${metadataEditProtectedSql('a.id', 'published-at')} AS protection_date,
+    ${admissionApprovalSql('a.id')} AS admission_open,
+    EXISTS (SELECT 1 FROM ${ADMISSION_TABLE} d
+      WHERE d.canonical_url_hash = a.canonical_url_hash AND d.released_at IS NOT NULL) AS publisher_released,
     (SELECT s.updated_at FROM media_sources s WHERE s.source_key = a.source_key) AS source_updated_at,
     CASE WHEN ? THEN (SELECT c.title FROM media_gdelt_candidates c
       WHERE c.canonical_url_hash = a.canonical_url_hash) END AS gdelt_title
@@ -170,7 +185,7 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
     Boolean(metadata) || provider.startsWith('publisher_'), at,
     { provider_key: 'metadata_work', route_key: 'article_enrich' });
   const targets = [row.canonical_url, row.original_url];
-  const preflight = record(row.title, row.published_at);
+  const preflight = row.admission_open ? null : record(row.title, row.published_at);
   if (preflight) { await preflight.run(); await finish('partial'); return; }
   if (!source || !metadataWorkSourceEligible(source, row.image_policy)) {
     await finish('disallowed');
@@ -218,6 +233,7 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
       metadata = await resolvePublisherMetadata(db, row.id, row, source, {
         title: row.title, author: row.author, published_at: row.published_at,
         image_url: row.og_image_url, display_title: row.display_title, fresh: allowNewTitle,
+        revalidate: Boolean(row.publisher_released),
       }, url => targets.push(url));
     }
   } catch (error) {
