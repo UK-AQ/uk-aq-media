@@ -8,6 +8,8 @@ import {
   FAMILIES_FOR_CLEAN_AIR_SOURCE_KEY,
   configuredNcasRouteKeys, configuredPublisherRssRouteKeys, DSAWSP_INDEX_ROUTE_KEY,
   configuredNewsIndexRoute, NEWS_INDEX_SOURCE_KEYS,
+  claimOpenAqPollSlot, openAqPollPhase, openAqPollSlot, openAqPollWindowIsOpen,
+  OPENAQ_ROUTE_KEY, OPENAQ_SOURCE_KEY,
   scheduledGuardianRouteKeys,
   publisherRssCooldowns, publisherRssDeliveryGate, ScanError,
   type DiscoveryMessage, type DisplayTitleAiRuntime,
@@ -166,7 +168,7 @@ async function loadPublisherRssSource(db: D1Database, sourceKey: string) {
   }
 }
 
-async function enqueueScheduledDiscovery(env: MediaDiscoveryEnv): Promise<number> {
+async function enqueueScheduledDiscovery(env: MediaDiscoveryEnv, dispatchedAt = Date.now()): Promise<number> {
   try {
     // This explicit adapter allowlist prevents enabling unfinished publishers through D1 alone.
     // Request data never participates in this internally selected, bounded work list.
@@ -179,7 +181,7 @@ async function enqueueScheduledDiscovery(env: MediaDiscoveryEnv): Promise<number
       loadPublisherRssSource(env.MEDIA_DB, 'sky-news'),
       loadPublisherRssSource(env.MEDIA_DB, 'the-independent'),
       loadPublisherRssSource(env.MEDIA_DB, 'carbon-brief'),
-      loadPublisherRssSource(env.MEDIA_DB, 'openaq'),
+      loadPublisherRssSource(env.MEDIA_DB, OPENAQ_SOURCE_KEY),
       loadPublisherRssSource(env.MEDIA_DB, 'phys-org'),
       loadPublisherRssSource(env.MEDIA_DB, 'university-of-exeter'),
       loadPublisherRssSource(env.MEDIA_DB, 'impact-on-urban-health'),
@@ -211,7 +213,7 @@ async function enqueueScheduledDiscovery(env: MediaDiscoveryEnv): Promise<number
     }
     // Broad-topic RSS publishers use AQ relevance filtering. Specialist sources
     // apply their existing source-specific inclusion rules and configured publication policies.
-    for (const source of [bbc, sky, independent, carbonBrief, openaq, physOrg, exeter,
+    for (const source of [bbc, sky, independent, carbonBrief, physOrg, exeter,
       impactOnUrbanHealth, seeTheAir, climateWithBrian, healthyAirCoalition,
       mumsForLungs, breatheLondonCommunities]) {
       if (!source?.enabled) continue;
@@ -259,14 +261,40 @@ async function enqueueScheduledDiscovery(env: MediaDiscoveryEnv): Promise<number
       const routeKey = configuredNewsIndexRoute(source);
       if (routeKey) messages.push({ type: 'source_scan', source_key: source.source_key, route_key: routeKey });
     }
-    if (messages.length === 0) return 0;
-    await env.MEDIA_DISCOVERY_QUEUE.sendBatch(messages.map(body => ({ body })));
-    return messages.length;
+    if (messages.length) await env.MEDIA_DISCOVERY_QUEUE.sendBatch(messages.map(body => ({ body })));
+    const queuedOpenAq = openaq && configuredPublisherRssRouteKeys(openaq).includes(OPENAQ_ROUTE_KEY)
+      ? await enqueueOpenAqPoll(env, openAqPollPhase(openaq.discovery_config), dispatchedAt,
+        cooldowns.get(OPENAQ_SOURCE_KEY)) : false;
+    return messages.length + Number(queuedOpenAq);
   } catch {
     await recordQueueFailure(env.MEDIA_DB, 'discovery_schedule_failed');
     console.error(JSON.stringify({ event: 'discovery_schedule_failed' }));
     throw new Error('discovery_schedule_failed');
   }
+}
+
+async function enqueueOpenAqPoll(env: MediaDiscoveryEnv, phase: ReturnType<typeof openAqPollPhase>, dispatchedAt: number,
+  cooldown: string | undefined): Promise<boolean> {
+  if (phase.error) {
+    console.warn(JSON.stringify({ event: 'publisher_rss_config_mismatch',
+      source_key: OPENAQ_SOURCE_KEY, route_key: OPENAQ_ROUTE_KEY, code: phase.error,
+      field: 'poll_phase_utc' }));
+    return false;
+  }
+  if (cooldown) {
+    console.info(JSON.stringify({ event: 'publisher_rss_schedule_deferred',
+      source_key: OPENAQ_SOURCE_KEY, retry_not_before: cooldown }));
+    return false;
+  }
+  const slot = openAqPollSlot(phase.hour, dispatchedAt);
+  const now = Date.now();
+  if (!openAqPollWindowIsOpen(slot, dispatchedAt) || !openAqPollWindowIsOpen(slot, now) ||
+      !await claimOpenAqPollSlot(env.MEDIA_DB, slot, now)) return false;
+  await env.MEDIA_DISCOVERY_QUEUE.send({ type: 'source_scan', source_key: OPENAQ_SOURCE_KEY,
+    route_key: OPENAQ_ROUTE_KEY, normal_poll_slot: slot });
+  console.info(JSON.stringify({ event: 'openaq_normal_poll_queued',
+    slot_start_at: new Date(slot).toISOString() }));
+  return true;
 }
 
 export default {
@@ -305,8 +333,8 @@ export default {
       await reconcileSocialQueues(env);
     }
   },
-  async scheduled(_controller, env): Promise<void> {
-    try { await enqueueScheduledDiscovery(env); }
+  async scheduled(controller, env): Promise<void> {
+    try { await enqueueScheduledDiscovery(env, controller.scheduledTime); }
     finally { await Promise.all([scheduleReviews(env), scheduleMetadata(env), scheduleAdmission(env), reconcileSocialQueues(env)]); }
   },
   async queue(batch, env, ctx?: ExecutionContext): Promise<void> {
@@ -377,6 +405,15 @@ export default {
         continue;
       }
       try {
+        const { normal_poll_slot: slot } = parsed.data;
+        if (slot !== undefined && parsed.data.source_key === OPENAQ_SOURCE_KEY &&
+            parsed.data.route_key === OPENAQ_ROUTE_KEY && message.attempts === 1 &&
+            !openAqPollWindowIsOpen(slot, Date.now())) {
+          console.info(JSON.stringify({ event: 'openaq_normal_poll_expired',
+            message_id: message.id, slot_start_ms: slot }));
+          message.ack();
+          continue;
+        }
         const gate = await publisherRssDeliveryGate(env.MEDIA_DB, parsed.data.source_key,
           parsed.data.route_key, message.timestamp);
         if (gate) {
@@ -402,8 +439,9 @@ export default {
         await reconcileSocialQueues(env);
         message.ack();
       } catch (error) {
+        const recordedValidationFailure = error instanceof ScanError && error.details.recorded_validation_failure;
         const retry = error instanceof ScanError ? error.details.retry : undefined;
-        const delaySeconds = retry
+        const delaySeconds = recordedValidationFailure ? null : retry
           ? Math.min(retry.delaySeconds,
             Math.max(1, Math.ceil((Date.parse(retry.notBefore) - Date.now()) / 1000))) : 300;
         console.error(JSON.stringify({ event: 'discovery_message_failed',
@@ -412,9 +450,11 @@ export default {
           run_id: error instanceof ScanError ? error.details.run_id ?? null : null,
           error_code: error instanceof ScanError ? error.code : 'source_scan_failed',
           retry_delay_seconds: delaySeconds, retry_not_before: retry?.notBefore ?? null,
-          retry_reason: retry?.reason ?? 'default',
+          retry_reason: recordedValidationFailure ? null : retry?.reason ?? 'default',
+          retry_decision: recordedValidationFailure ? 'next_scheduled_scan' : 'retry',
           ...(error instanceof ScanError && error.details.feed ? { feed: error.details.feed } : {}) }));
-        message.retry({ delaySeconds });
+        if (delaySeconds === null) message.ack();
+        else message.retry({ delaySeconds });
       }
     }
   },

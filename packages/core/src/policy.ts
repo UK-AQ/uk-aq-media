@@ -15,11 +15,15 @@ export function permitsImageMetadata(sourcePolicy: string, articlePolicy = sourc
     (sourcePolicy === 'remote_preview' || sourcePolicy === 'local_copy_permitted');
 }
 export const SearchIndexPolicy = z.enum(['metadata_only', 'feed_body_text']);
+export const OPENAQ_SOURCE_KEY = 'openaq';
+export const OPENAQ_ROUTE_KEY = 'openaq-medium';
 
 export const DiscoveryRouteSchema = z.object({
   route_key: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
   url: z.url(),
   max_items: z.number().int().min(1).max(20),
+  // The scheduler validates this value independently of feed and metadata access.
+  poll_phase_utc: z.unknown().optional(),
 }).strict();
 
 const DiscoveryConfigSchema = z.object({
@@ -59,6 +63,13 @@ export const SourceSchema = z.object({
   if (source.discovery_method === 'deferred' && hasRssConfig) {
     context.addIssue({ code: 'custom', path: ['discovery_config'], message: 'deferred_config_must_be_empty' });
   }
+  source.discovery_config.routes?.forEach((route, index) => {
+    if (Object.hasOwn(route, 'poll_phase_utc') &&
+        (source.source_key !== OPENAQ_SOURCE_KEY || route.route_key !== OPENAQ_ROUTE_KEY)) {
+      context.addIssue({ code: 'custom', path: ['discovery_config', 'routes', index, 'poll_phase_utc'],
+        message: 'poll_phase_utc_requires_openaq_medium' });
+    }
+  });
 });
 export type Source = z.infer<typeof SourceSchema>;
 export type Status = z.infer<typeof ArticleStatus>;

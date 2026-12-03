@@ -23,7 +23,7 @@ const publisherSources = sources.filter(source =>
     'climate-with-brian', 'healthy-air-coalition', 'mums-for-lungs', 'breathe-london-communities']
     .includes(source.source_key));
 assert.equal(PUBLISHER_RSS_ROUTES.length, 23);
-assert.equal(1 + GUARDIAN_ROUTES.length + PUBLISHER_RSS_ROUTES.length, 35);
+assert.equal(1 + GUARDIAN_ROUTES.length + PUBLISHER_RSS_ROUTES.length, 38);
 for (const configured of publisherSources) {
   assert.equal(configured.publication_policy, configured.source_key === 'mums-for-lungs'
     ? 'auto_approve' : 'manual');

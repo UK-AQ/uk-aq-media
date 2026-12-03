@@ -133,11 +133,17 @@ export const GUARDIAN_ROUTES = [
   { route_key: 'guardian-science', url: 'https://www.theguardian.com/science/rss', kind: 'filtered' },
   { route_key: 'guardian-technology', url: 'https://www.theguardian.com/technology/rss',
     fetch_url: 'https://www.theguardian.com/uk/technology/rss', kind: 'filtered' },
+  { route_key: 'guardian-heathrow-third-runway',
+    url: 'https://www.theguardian.com/environment/heathrow-third-runway/rss', kind: 'filtered' },
+  { route_key: 'guardian-heathrow-airport',
+    url: 'https://www.theguardian.com/uk-news/heathrow-airport/rss', kind: 'filtered' },
+  { route_key: 'gwyntopham', url: 'https://www.theguardian.com/profile/gwyntopham/rss', kind: 'filtered' },
 ] as const;
 
 export type GuardianRouteKey = typeof GUARDIAN_ROUTES[number]['route_key'];
 export type GuardianRouteKind = typeof GUARDIAN_ROUTES[number]['kind'];
 export const GUARDIAN_RSS_HOST = 'https://www.theguardian.com';
+export const GUARDIAN_RSS_MAX_ITEMS_PER_ROUTE = 10;
 
 export function guardianRouteKind(routeKey: GuardianRouteKey): GuardianRouteKind | null {
   return GUARDIAN_ROUTES.find(route => route.route_key === routeKey)?.kind ?? null;
@@ -169,7 +175,8 @@ function configuredRoute(source: Source, routeKey: string): {
   }
   const expected = GUARDIAN_ROUTES.find(route => route.route_key === routeKey);
   const route = source.discovery_config.routes?.find(candidate => candidate.route_key === routeKey);
-  if (!expected || !route || route.url !== expected.url || route.max_items > 10) {
+  if (!expected || !route || route.url !== expected.url ||
+      route.max_items > GUARDIAN_RSS_MAX_ITEMS_PER_ROUTE) {
     throw new ScanError('guardian_route_config_mismatch');
   }
   return { ...route, route_key: expected.route_key };
@@ -326,7 +333,8 @@ export async function storedGuardianRssRoutes(db: D1Database, articleId: number,
   configured: GuardianRouteKey[]): Promise<GuardianRouteKey[]> {
   const { results } = await db.prepare(`SELECT route_key FROM media_article_discovery_evidence
     WHERE article_id = ? AND source_key = 'the-guardian' AND provider_key = 'publisher_rss'
-    ORDER BY last_seen_at DESC, route_key LIMIT 11`).bind(articleId).all<{ route_key: string }>();
+    ORDER BY last_seen_at DESC, route_key LIMIT ?`)
+    .bind(articleId, GUARDIAN_ROUTES.length).all<{ route_key: string }>();
   return results.map(row => configured.find(key => key === row.route_key))
     .filter((key): key is GuardianRouteKey => key !== undefined);
 }

@@ -3,8 +3,10 @@ import {
   type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import {
-  MAX_CONTENT_ENCODED_PREVIEW_SCAN_BYTES, parseRssItems, readRssFeed, ScanError,
+  CARBON_BRIEF_MAX_FEED_BYTES, MAX_CONTENT_ENCODED_PREVIEW_SCAN_BYTES, MAX_FEED_BYTES,
+  parseRssItems, readRssFeed, ScanError,
 } from './rss';
+import { OPENAQ_ROUTE_KEY, OPENAQ_SOURCE_KEY } from './openaq-polling';
 
 // Bioengineer.org and Scienmag are intentionally absent from this allow-list; migration 0046
 // retires their former sources and blocks both publisher domains from News admission.
@@ -42,8 +44,9 @@ export const PUBLISHER_RSS_ROUTES = [
     canonical_domain: 'the-independent.com', max_items: 10 },
   { source_key: 'carbon-brief', route_key: 'carbon-brief-feed',
     url: 'https://www.carbonbrief.org/feed/', canonical_domain: 'carbonbrief.org', max_items: 20,
-    allowed_manual_redirect_url: 'https://www.carbonbrief.org/feed' },
-  { source_key: 'openaq', route_key: 'openaq-medium',
+    allowed_manual_redirect_url: 'https://www.carbonbrief.org/feed',
+    max_feed_bytes: CARBON_BRIEF_MAX_FEED_BYTES },
+  { source_key: OPENAQ_SOURCE_KEY, route_key: OPENAQ_ROUTE_KEY,
     url: 'https://openaq.medium.com/feed', canonical_domain: 'openaq.medium.com', max_items: 20,
     content_encoded_preview_scan_bytes: MAX_CONTENT_ENCODED_PREVIEW_SCAN_BYTES },
   { source_key: 'phys-org', route_key: 'phys-org-environment',
@@ -73,6 +76,10 @@ export const PUBLISHER_RSS_ROUTES = [
 
 export type PublisherRssSourceKey = typeof PUBLISHER_RSS_ROUTES[number]['source_key'];
 type PublisherRssRoute = typeof PUBLISHER_RSS_ROUTES[number];
+
+function feedByteLimit(route: PublisherRssRoute): number {
+  return 'max_feed_bytes' in route ? route.max_feed_bytes : MAX_FEED_BYTES;
+}
 
 export type PublisherRssConfigurationDiagnostic = {
   code: 'unsupported_source' | 'source_disabled' | 'source_type' | 'canonical_domain' |
@@ -185,7 +192,8 @@ export async function discoverPublisherRss(source: Source, routeKey: string, fet
   const allowedRedirect = 'allowed_manual_redirect_url' in route
     ? route.allowed_manual_redirect_url : undefined;
   return parseConfiguredPublisherRssFeed(
-    await readRssFeed(route.url, 'publisher_rss', allowedRedirect, fetcher), source, route, metadataOnly);
+    await readRssFeed(route.url, 'publisher_rss', allowedRedirect, fetcher, feedByteLimit(route)),
+    source, route, metadataOnly);
 }
 
 export async function parsePublisherRssFeed(xml: string, source: Source, routeKey: string): Promise<{
@@ -199,6 +207,7 @@ async function parseConfiguredPublisherRssFeed(xml: string, source: Source, rout
   const contentEncodedPreviewScanBytes = 'content_encoded_preview_scan_bytes' in route
     ? route.content_encoded_preview_scan_bytes : null;
   const parsed = parseRssItems(xml, route.max_items, {
+    max_feed_bytes: feedByteLimit(route),
     review_description: true,
     ...(contentEncodedPreviewScanBytes === null ? {} : { content_encoded_preview: {
       max_scan_bytes: contentEncodedPreviewScanBytes,

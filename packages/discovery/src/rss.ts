@@ -3,6 +3,7 @@ import { publisherPublicationDate } from './publisher-publication-date';
 import { XMLParser, XMLValidator } from 'fast-xml-parser';
 
 export const MAX_FEED_BYTES = 1024 * 1024;
+export const CARBON_BRIEF_MAX_FEED_BYTES = 2 * MAX_FEED_BYTES;
 export const MAX_CONTENT_ENCODED_PREVIEW_SCAN_BYTES = 64 * 1024;
 const FEED_TIMEOUT_MS = 20_000;
 const record = (value: unknown): Record<string, unknown> =>
@@ -31,6 +32,10 @@ export interface FeedFailureDiagnostics {
   failure_kind: 'http' | 'timeout' | 'network' | 'validation';
   retry_after: FeedRetryAfter;
   cf_ray: string | null;
+  feed_limit_bytes?: number;
+  decoded_bytes_at_abort?: number;
+  redirect_rejection?: 'missing_location' | 'invalid_location' | 'non_https' |
+    'destination_not_allowlisted' | 'redirect_chain';
 }
 export interface ScanRetry {
   delaySeconds: number;
@@ -41,6 +46,7 @@ export interface ScanErrorDetails {
   feed?: FeedFailureDiagnostics;
   retry?: ScanRetry;
   run_id?: string;
+  recorded_validation_failure?: true;
 }
 export class ScanError extends Error {
   constructor(public readonly code: string, public readonly details: ScanErrorDetails = {}) {
@@ -73,7 +79,8 @@ export function feedRetryAfter(value: string | null, now = Date.now()): FeedRetr
 }
 
 export async function readRssFeed(url: string, adapterKey: string,
-  allowedManualRedirectUrl?: string, fetcher: typeof fetch = fetch): Promise<string> {
+  allowedManualRedirectUrl?: string, fetcher: typeof fetch = fetch,
+  maxFeedBytes = MAX_FEED_BYTES): Promise<string> {
   const controller = new AbortController();
   const started = Date.now();
   const timeout = setTimeout(() => controller.abort(), FEED_TIMEOUT_MS);
@@ -81,6 +88,8 @@ export async function readRssFeed(url: string, adapterKey: string,
   let status: number | null = null;
   let retryAfter = feedRetryAfter(null);
   let cfRay: string | null = null;
+  let bytesAtAbort: number | undefined;
+  let redirectRejection: FeedFailureDiagnostics['redirect_rejection'];
   const cancelBody = async (response: Response): Promise<void> => {
     try { await response.body?.cancel(); } catch { /* Preserve the original HTTP failure. */ }
   };
@@ -106,24 +115,36 @@ export async function readRssFeed(url: string, adapterKey: string,
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get('Location');
       await cancelBody(response);
-      let resolvedLocation: string | null = null;
-      try { resolvedLocation = location ? new URL(location, url).href : null; } catch { /* reject */ }
-      if (!allowedManualRedirectUrl || resolvedLocation !== allowedManualRedirectUrl) {
+      let destination: URL | undefined;
+      try { if (location) destination = new URL(location, url); } catch { /* reject */ }
+      if (!allowedManualRedirectUrl || destination?.protocol !== 'https:' ||
+          destination.href !== allowedManualRedirectUrl) {
+        redirectRejection = !location ? 'missing_location' : !destination ? 'invalid_location'
+          : destination.protocol !== 'https:' ? 'non_https' : 'destination_not_allowlisted';
         throw new ScanError('feed_redirect_rejected');
       }
       response = await request(allowedManualRedirectUrl);
       if (response.status >= 300 && response.status < 400) {
         await cancelBody(response);
+        redirectRejection = 'redirect_chain';
         throw new ScanError('feed_redirect_chain_rejected');
       }
     }
     if (!response.ok || !response.body) {
       await cancelBody(response);
-      throw new ScanError(`feed_http_${response.status}`);
+      throw new ScanError(response.ok && adapterKey === 'publisher_rss'
+        ? 'invalid_rss' : `feed_http_${response.status}`);
     }
     phase = 'feed_stream_read';
     const reader = response.body.getReader();
     const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
+    const decode = (value?: Uint8Array): string => {
+      try { return decoder.decode(value, { stream: value !== undefined }); }
+      catch (error) {
+        if (adapterKey === 'publisher_rss') throw new ScanError('invalid_rss');
+        throw error;
+      }
+    };
     let bytes = 0;
     let xml = '';
     try {
@@ -131,10 +152,13 @@ export async function readRssFeed(url: string, adapterKey: string,
         const { value, done } = await reader.read();
         if (done) break;
         bytes += value.byteLength;
-        if (bytes > MAX_FEED_BYTES) throw new ScanError('feed_too_large');
-        xml += decoder.decode(value, { stream: true });
+        if (bytes > maxFeedBytes) {
+          bytesAtAbort = bytes;
+          throw new ScanError('feed_too_large');
+        }
+        xml += decode(value);
       }
-      return xml + decoder.decode();
+      return xml + decode();
     } finally {
       try { await reader.cancel(); } catch { /* Preserve the original stream failure. */ }
     }
@@ -147,6 +171,10 @@ export async function readRssFeed(url: string, adapterKey: string,
       failure_kind: code === 'feed_timeout' ? 'timeout' : code === 'feed_fetch_failed'
         ? 'network' : code.startsWith('feed_http_') ? 'http' : 'validation',
       retry_after: retryAfter, cf_ray: cfRay,
+      ...(bytesAtAbort === undefined ? {} : {
+        feed_limit_bytes: maxFeedBytes, decoded_bytes_at_abort: bytesAtAbort,
+      }),
+      ...(redirectRejection ? { redirect_rejection: redirectRejection } : {}),
     };
     // No exception messages, request URLs, bodies or unrestricted HTTP headers.
     console.error(JSON.stringify({ event: `${adapterKey}_feed_fetch_error`, ...feed }));
@@ -313,12 +341,13 @@ export function parseRssItems(xml: string, maxItems: number,
     review_description?: boolean;
     content_encoded_preview?: ContentEncodedPreviewOptions;
     retain_content_encoded?: boolean;
+    max_feed_bytes?: number;
   } = {}): {
   items: ParsedRssItem[];
   items_seen: number;
   items_invalid: number;
 } {
-  if (new TextEncoder().encode(xml).byteLength > MAX_FEED_BYTES ||
+  if (new TextEncoder().encode(xml).byteLength > (options.max_feed_bytes ?? MAX_FEED_BYTES) ||
       /<!DOCTYPE|<!ENTITY/i.test(xml) || XMLValidator.validate(xml) !== true) {
     throw new ScanError('invalid_rss');
   }

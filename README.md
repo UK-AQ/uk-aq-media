@@ -328,14 +328,14 @@ Editorial admin requests require `Authorization: Bearer <UK_AQ_MEDIA_ADMIN_TOKEN
   `{ "display_title": "Human wording" }` — set/change a human-origin title for any
   article; use `{ "display_title": null }` to clear it and restore publisher-title fallback.
 - `POST /admin/articles/:id/guardian-image-refresh/preview` with
-  `{ "route_key": "guardian-environment" }` — refetch one bounded current Guardian RSS
-  route and return the stored and best permitted publisher-supplied image metadata without
-  mutation.
+  optional `{ "route_key": "guardian-environment" }` — check the preferred bounded Guardian RSS
+  route first when supplied, then use the configured routes if needed. Return the stored
+  and proposed publisher-supplied image metadata without mutation.
 - `POST /admin/articles/:id/guardian-image-refresh/apply` with the previewed `route_key`,
   `expected_current_image_url`, `proposed_image_url`, and
   `"confirm_replace_existing": true` — refetch and revalidate the current RSS proposal,
   then replace that single Guardian article image using a compare-and-swap update.
-- `POST /admin/guardian-image-refresh/preview` — fetch each of the eleven configured,
+- `POST /admin/guardian-image-refresh/preview` — fetch each of the fourteen configured,
   at-most-ten-item Guardian RSS routes once and return the bounded safe bulk-repair plan plus
   its deterministic `repair_token`, without mutation.
 - `POST /admin/guardian-image-refresh/apply` with
@@ -447,14 +447,10 @@ separately authorised TEST operation before website integration.
 The discovery Worker exposes one authenticated backend scheduling route:
 
 - `POST /scheduler/run` requires `UK_AQ_MEDIA_WORKER_HTTP_SECRET` only through
-  `x-uk-aq-worker-http-secret` and returns `202` with `{ "ok": true, "queued": 36 }`
-  when all current routes and all three Guardian author rules are enabled: one AQN scan,
-  eleven Guardian routes, four BBC routes, four Sky routes, five Independent routes,
-  one route for each RSS specialist publisher, one route for each of the DSAWSP and CAWS
-  publisher indexes, and the three exact NCAS tag-index routes.
-  Disabled or structurally mismatched author rules omit only their profile route, so
-  `queued` reports the actual bounded message count. The
-  count reflects only enabled, internally configured supported work and may be zero.
+  `x-uk-aq-worker-http-secret` and returns `202`. The response includes `ok: true` and
+  `queued`, the actual number of supported work units queued. Guardian contributes
+  fourteen routes when the source and all three existing author rules are enabled.
+  Disabled or structurally mismatched author rules omit their respective profile routes.
 - Authentication failure returns `401` before any D1 or Queue access. Other methods
   on that path return `405` with `Allow: POST`; unknown paths return `404`.
 - Request data cannot select a source, choose a message type or inject arbitrary
@@ -523,16 +519,15 @@ future discoveries Pending. Rediscovery does not apply a source-policy change to
 existing article.
 
 Guardian uses the Gary Fuller, Damian Carrington and Fiona Harvey profile RSS feeds,
-the direct Guardian Air Pollution feed, and seven broader Environment, Pollution,
-UK, World, Climate Crisis, Science and Technology feeds. Each of the eleven routes
-is limited to 10 entries and runs as separate Queue work. The shared RSS boundary
-uses a 1 MiB limit, 20-second timeout and `redirect: 'manual'`. The Environment and
-Technology endpoints currently redirect; only their exact configured same-publisher
-canonical targets are accepted for one explicit bounded second request. All other
-redirects and redirect chains fail closed.
+the direct Guardian Air Pollution feed, and ten filtered feeds: Environment, Pollution,
+UK, World, Climate Crisis, Science, Technology, Heathrow Third Runway, Heathrow Airport
+and the Gwyn Topham profile. Each route is limited to 10 entries and runs as separate
+Queue work. The shared RSS boundary uses a 1 MiB limit, 20-second timeout and
+`redirect: 'manual'`. The adapter fetches Environment and Technology at their exact
+canonical targets. The three added routes use their configured URLs directly.
 
-Profile feeds bypass relevance because route identity is strong author evidence,
-and Air Pollution is directly in scope. The seven broader routes retain only items
+The three author-rule profile feeds bypass relevance under their enabled always-include
+rules, and Air Pollution is directly in scope. The ten filtered routes retain only items
 that match the deterministic metadata-only AQ filter or an `always_include` author
 rule; they do not require a profile rule for their route, and run rows record
 `items_filtered`. Stale profile work whose rule was disabled or removed is recorded

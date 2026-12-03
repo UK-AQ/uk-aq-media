@@ -44,7 +44,7 @@ import {
 } from './guardian';
 import { mediaDeterministicRelevanceFilter } from './relevance';
 import { ScanError, type FeedFailureDiagnostics, type ScanRetry } from './rss';
-import { publisherRssRetry } from './publisher-rss-retry';
+import { isDeterministicPublisherRssFailure, isPublisherRssWork, publisherRssRetry } from './publisher-rss-retry';
 import {
   persistArticle, persistDiscoveryEvidence, persistPossibleDuplicateHold,
   publicationAuthorRule,
@@ -74,6 +74,7 @@ export const DiscoveryMessageSchema = z.discriminatedUnion('type', [
     type: z.literal('source_scan'),
     source_key: z.string().min(1).max(100),
     route_key: z.string().min(1).max(100).optional(),
+    normal_poll_slot: z.number().int().nonnegative().optional(),
   }).strict(),
   z.object({ type: z.literal('publisher_admission_recheck'), hash: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
   z.object({ type: z.literal('article_enrich'), article_id: z.number().int().positive() }).strict(),
@@ -85,7 +86,11 @@ export const DiscoveryMessageSchema = z.discriminatedUnion('type', [
 export type DiscoveryMessage = z.infer<typeof DiscoveryMessageSchema>;
 export { ScanError } from './rss';
 export { configuredNewsIndexRoute, NEWS_INDEX_SOURCE_KEYS, newsIndexSourceMatches } from './news-index';
-export { publisherRssCooldowns, publisherRssDeliveryGate } from './publisher-rss-retry';
+export { isDeterministicPublisherRssFailure, isPublisherRssWork, isTransientPublisherRssFailure,
+  publisherRssCooldowns, publisherRssDeliveryGate } from './publisher-rss-retry';
+export { OPENAQ_ROUTE_KEY, OPENAQ_SOURCE_KEY, OPENAQ_POLL_INTERVAL_MS,
+  NORMAL_DISCOVERY_INTERVAL_MS, claimOpenAqPollSlot, openAqPollPhase, openAqPollSlot,
+  openAqPollWindowIsOpen, nextOpenAqPollSlot, lastClaimedOpenAqPollSlot } from './openaq-polling';
 export { parseAqnFeed, AQN_FEED } from './aqn';
 export {
   configuredCawsIndex, discoverCaws, extractCawsIndexCandidates,
@@ -127,7 +132,8 @@ export { extractCawsArticlePreviewImage, fetchCawsArticlePreviewImage } from './
 export type { ArticleHeadMetadata } from './article-head-metadata';
 export {
   configuredGuardianRouteKeys, discoverGuardianCurrentRssImageView,
-  discoverGuardianPreviewForArticle, GUARDIAN_RSS_HOST, GUARDIAN_ROUTES, guardianPreviewForArticleFromFeed,
+  discoverGuardianPreviewForArticle, GUARDIAN_RSS_HOST, GUARDIAN_ROUTES, GUARDIAN_RSS_MAX_ITEMS_PER_ROUTE,
+  guardianPreviewForArticleFromFeed,
   guardianRssImageViewFromFeeds, parseGuardianFeed, recoverGuardianRssImage, scheduledGuardianRouteKeys,
   selectGuardianPreviewCandidate, storedGuardianRssRoutes,
 } from './guardian';
@@ -819,6 +825,7 @@ export async function runSourceScan(db: D1Database, sourceKey: string, routeKey:
       ? safeD1Failure(error) : null;
     const code = error instanceof ScanError ? error.code : 'source_scan_' + stage + '_' +
       category + (d1 && d1.reason !== 'unclassified' ? '_' + d1.reason : '');
+    const deterministic = isPublisherRssWork(sourceKey, routeKey) && isDeterministicPublisherRssFailure(code);
     // Never persist publisher HTML, full exception messages or raw URLs.
     // Structured logs retain the run correlation needed for a targeted diagnosis.
     console.error(JSON.stringify({ event: 'source_scan_exception',
@@ -835,10 +842,15 @@ export async function runSourceScan(db: D1Database, sourceKey: string, routeKey:
       await finishRun(db, runId, 'skipped', seen, invalid, filtered, code);
       return;
     }
-    try { await finishRun(db, runId, 'failed', seen, invalid, filtered, code, feed, retry); }
+    let recordedValidationFailure: true | undefined;
+    try {
+      await finishRun(db, runId, 'failed', seen, invalid, filtered, code, feed, retry, deterministic);
+      if (deterministic) recordedValidationFailure = true;
+    }
     catch { console.error(JSON.stringify({ event: 'run_evidence_unavailable', run_id: runId })); }
     if (error instanceof ScanError) {
-      throw new ScanError(code, { ...error.details, retry, run_id: runId });
+      throw new ScanError(code, { ...error.details, retry, run_id: runId,
+        recorded_validation_failure: recordedValidationFailure });
     }
     throw error;
   }
@@ -846,14 +858,19 @@ export async function runSourceScan(db: D1Database, sourceKey: string, routeKey:
 
 async function finishRun(db: D1Database, id: string, status: 'failed' | 'skipped',
   seen: number, invalid: number, filtered: number, code: string,
-  feed?: FeedFailureDiagnostics, retry?: ScanRetry): Promise<void> {
+  feed?: FeedFailureDiagnostics, retry?: ScanRetry, deterministic = false): Promise<void> {
   const now = new Date().toISOString();
-  await db.prepare(`UPDATE media_discovery_runs SET status = ?, finished_at = ?, updated_at = ?,
+  const result = await db.prepare(`UPDATE media_discovery_runs SET status = ?, finished_at = ?, updated_at = ?,
     items_seen = ?, items_invalid = ?, items_filtered = ?, error_code = ?,
     feed_diagnostics = ?, retry_not_before = ? WHERE id = ?`)
     .bind(status, now, now, seen, invalid, filtered, code,
-      feed ? JSON.stringify({ ...feed, retry_delay_seconds: retry?.delaySeconds ?? null,
-        retry_reason: retry?.reason ?? null }) : null, retry?.notBefore ?? null, id).run();
+      feed || deterministic ? JSON.stringify({ ...feed, retry_delay_seconds: retry?.delaySeconds ?? null,
+        retry_reason: retry?.reason ?? null,
+        retry_decision: deterministic ? 'next_scheduled_scan' : 'retry' }) : null,
+      retry?.notBefore ?? null, id).run();
+  if (deterministic && (!result.success || result.meta.changes !== 1)) {
+    throw new Error('failed_discovery_run_evidence_not_saved');
+  }
 }
 
 /** Best-effort bounded evidence for enqueue/unsupported-work failures. D1 outages can only log. */

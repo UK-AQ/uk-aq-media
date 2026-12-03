@@ -1,13 +1,14 @@
 import { HttpError, loadSource, type Status } from '@uk-aq-media/core';
 import {
   discoverGuardianCurrentRssImageView,
+  GUARDIAN_ROUTES, GUARDIAN_RSS_MAX_ITEMS_PER_ROUTE,
   type GuardianPreviewCandidate,
   type GuardianRssArticleImageEvidence,
   type GuardianRssImageView,
   type GuardianRouteKey,
 } from '@uk-aq-media/discovery';
 
-const MAX_GUARDIAN_RSS_ARTICLES = 11 * 10;
+const MAX_GUARDIAN_RSS_ARTICLES = GUARDIAN_ROUTES.length * GUARDIAN_RSS_MAX_ITEMS_PER_ROUTE;
 const D1_URL_QUERY_CHUNK = 50;
 const REPAIR_TOKEN_VERSION = 'guardian-image-repair-v1';
 
@@ -121,7 +122,8 @@ async function repairToken(changes: GuardianImageRepairChange[]): Promise<string
 
 export async function planGuardianImageRepairs(view: GuardianRssImageView,
   rows: GuardianImageRepairRow[], totals: GuardianRowCounts): Promise<GuardianImageRepairPlan> {
-  if (view.articles.size > MAX_GUARDIAN_RSS_ARTICLES || rows.length > MAX_GUARDIAN_RSS_ARTICLES) {
+  if (view.article_observations > MAX_GUARDIAN_RSS_ARTICLES ||
+      view.articles.size > MAX_GUARDIAN_RSS_ARTICLES || rows.length > MAX_GUARDIAN_RSS_ARTICLES) {
     throw new HttpError(503, 'guardian_image_repair_bound_exceeded');
   }
   const changes: GuardianImageRepairChange[] = [];
