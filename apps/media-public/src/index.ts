@@ -1,5 +1,5 @@
-import { allTopicsPredicate, selectedTopicSlugs, boundedLimit, fetchRemotePreviewImage, guardianRemotePreviewUrl, publicSyndicationVisibilitySql, homepageLatestSixSnapshot, homepageLatestSixState, HttpError, httpFailure, json, meaningfulSearchTerms, MAX_SEARCH_QUERY_CHARACTERS, reconcileHomepageLatestSix, remotePreviewUrl, currentLocalImageVersion, permittedStoredImageUrl, publicPreviewImageUrl,
-  isCnaImageCdnUrl, requirePublisherDomainAllowed, type PublicArticle } from '@uk-aq-media/core';
+import { allTopicsPredicate, selectedTopicSlugs, boundedLimit, readRemotePreviewImage, guardianRemotePreviewUrl, publicSyndicationVisibilitySql, homepageLatestSixSnapshot, homepageLatestSixState, HttpError, httpFailure, json, meaningfulSearchTerms, MAX_SEARCH_QUERY_CHARACTERS, reconcileHomepageLatestSix, remotePreviewUrl, currentLocalImageVersion, permittedStoredImageUrl, publicPreviewImageUrl,
+  requiresImageDomainCheck, requirePublisherDomainAllowed, type PublicArticle } from '@uk-aq-media/core';
 import { imageCacheVersion, versionedArticleImageUrl } from './image-cache-version';
 import { handleResearchPublic } from './research';
 
@@ -31,8 +31,6 @@ const SEARCH_FIELDS = ['title', 'publication', 'author', 'content'] as const;
 type SearchField = typeof SEARCH_FIELDS[number];
 
 const IMAGE_CACHE_TTL_SECONDS = 24 * 60 * 60;
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
-const IMAGE_TIMEOUT_MS = 10_000;
 const HOMEPAGE_CACHE_TTL_SECONDS = 24 * 60 * 60;
 
 type HomepageRow = {
@@ -236,41 +234,12 @@ async function homepageFeed(request: Request, env: MediaPublicEnv,
   return response;
 }
 
-async function boundedImageBytes(response: Response): Promise<Uint8Array> {
-  if (!response.body) throw new HttpError(502, 'image_upstream_missing_body');
-  const length = response.headers.get('Content-Length');
-  if (length && /^\d+$/.test(length) && Number(length) > MAX_IMAGE_BYTES) {
-    await response.body.cancel();
-    throw new HttpError(413, 'image_too_large');
-  }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > MAX_IMAGE_BYTES) throw new HttpError(413, 'image_too_large');
-      chunks.push(value);
-    }
-  } finally {
-    try { await reader.cancel('image read complete or rejected'); } catch { /* best effort */ }
-  }
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return bytes;
-}
-
 function imageResponse(bytes: Uint8Array, contentType: string): Response {
   return new Response(bytes, { status: 200, headers: {
     'Cache-Control': `public, max-age=${IMAGE_CACHE_TTL_SECONDS}`,
     'Content-Type': contentType,
     'Content-Length': String(bytes.byteLength),
+    'Content-Security-Policy': "default-src 'none'",
     'X-Content-Type-Options': 'nosniff',
   } });
 }
@@ -317,7 +286,7 @@ async function articleImage(request: Request, env: MediaPublicEnv,
     ? guardianRemotePreviewUrl(row.og_image_url)
     : remotePreviewUrl(row.og_image_url, row);
   if (!publisherUrl || !row.og_image_url) throw new HttpError(404, 'image_not_found');
-  if (isCnaImageCdnUrl(publisherUrl)) await requirePublisherDomainAllowed(env.MEDIA_DB, publisherUrl);
+  if (requiresImageDomainCheck(publisherUrl)) await requirePublisherDomainAllowed(env.MEDIA_DB, publisherUrl);
 
   const expectedVersion = await imageCacheVersion(row.og_image_url);
   const suppliedVersion = requestUrl.searchParams.get('v');
@@ -337,46 +306,16 @@ async function articleImage(request: Request, env: MediaPublicEnv,
     console.warn(JSON.stringify({ event: 'article_image_cache_read_failed', article_id: id }));
   }
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), IMAGE_TIMEOUT_MS);
-  try {
-    const imageFetch = await fetchRemotePreviewImage(publisherUrl, row, controller.signal, fetch,
-      url => requirePublisherDomainAllowed(env.MEDIA_DB, url));
-    if (!imageFetch.response) {
-      throw new HttpError(imageFetch.failure === 'timeout' ? 504 : 502,
-        imageFetch.failure === 'timeout' ? 'image_upstream_timeout'
-          : imageFetch.failure === 'redirect' ? 'image_upstream_redirect' : 'image_upstream_failed');
+  const { bytes, contentType } = await readRemotePreviewImage(publisherUrl, row,
+    url => requirePublisherDomainAllowed(env.MEDIA_DB, url));
+  const response = imageResponse(bytes, contentType);
+  context.waitUntil((async () => {
+    try { await caches.default.put(cacheKey, response.clone()); }
+    catch {
+      console.warn(JSON.stringify({ event: 'article_image_cache_write_failed', article_id: id }));
     }
-    const upstream = imageFetch.response;
-    if (upstream.status >= 300 && upstream.status < 400) {
-      await upstream.body?.cancel();
-      throw new HttpError(502, 'image_upstream_redirect');
-    }
-    if (!upstream.ok) {
-      await upstream.body?.cancel();
-      throw new HttpError(502, 'image_upstream_failed');
-    }
-    const contentType = upstream.headers.get('Content-Type')?.split(';', 1)[0]?.trim().toLowerCase();
-    if (!contentType?.startsWith('image/')) {
-      await upstream.body?.cancel();
-      throw new HttpError(415, 'invalid_image_content_type');
-    }
-    let bytes: Uint8Array;
-    try {
-      bytes = await boundedImageBytes(upstream);
-    } catch (error) {
-      if (controller.signal.aborted) throw new HttpError(504, 'image_upstream_timeout');
-      throw error;
-    }
-    const response = imageResponse(bytes, contentType);
-    context.waitUntil((async () => {
-      try { await caches.default.put(cacheKey, response.clone()); }
-      catch {
-        console.warn(JSON.stringify({ event: 'article_image_cache_write_failed', article_id: id }));
-      }
-    })());
-    return response;
-  } finally { clearTimeout(timeout); }
+  })());
+  return response;
 }
 
 export default {

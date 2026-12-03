@@ -1,6 +1,6 @@
 import {
-  canonicalizeUrl, guardianRemotePreviewUrl, HttpError, isCnaImageCdnUrl, normaliseArticleAuthorForStorage,
-  publisherHttpsUrl, remotePreviewUrl,
+  canonicalizeUrl, guardianRemotePreviewUrl, HttpError, isPublisherTenantImageCdnUrl, normaliseArticleAuthorForStorage,
+  publisherHttpsUrl, remotePreviewUrl, requiresImageDomainCheck,
   type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import { ScanError } from './rss';
@@ -23,6 +23,7 @@ type UrlEvidence = 'exact' | 'slash' | 'conflict' | 'unusable';
 type ResponseIdentity = {
   unscoped: boolean;
   canonical: boolean;
+  openGraph?: boolean;
   declared: boolean;
   standard: boolean;
   social: boolean;
@@ -225,7 +226,7 @@ function assessResponseIdentity(finalUrl: string | undefined, article: ArticleId
     graph.length > 0 && graph.every(signals => !signals.every(accepted));
   const unscoped = verified && !conflict && !unusable;
   const social = verified && (ogMatch || !og.length && (canonicalMatch || unscoped));
-  return { unscoped, matches, canonical: canonicalMatch && verified,
+  return { unscoped, matches, canonical: canonicalMatch && verified, openGraph: ogMatch && verified,
     declared: verified && (canonicalMatch || ogMatch),
     standard: verified && (unscoped || canonicalMatch || ogMatch || twitterMatch),
     structured: verified && graph.some(signals => signals.length > 0 && signals.every(accepted)),
@@ -363,6 +364,7 @@ function markedArticleMetadata(document: DefaultTreeAdapterTypes.Document,
 
 const accessExcluded = /(?:^|[\s_-])(?:abstract|excerpt|cookie|consent|newsletter|social|share|comments?|modal|sr-only|visually-hidden)(?:$|[\s_-])/i;
 const accessGate = /(?:^|[\s_-])(?:paywall|post-password-form|access-gate|challenge-form|challenge-platform)(?:$|[\s_-])/i;
+const softErrorHeadline = /^(?:404\b|(?:page |article )?not found\b|(?:this |the )?(?:page|article)\b.{0,64}\b(?:not found|no longer available)\b|access denied\b|just a moment\b|attention required\b)/i;
 
 function pageMarker(element: MarkedElement): string {
   return [attribute(element, 'id'), attribute(element, 'class')].join(' ');
@@ -376,12 +378,14 @@ function visibleForAdmission(element: MarkedElement): boolean {
 }
 
 function publicArticleEvidence(document: DefaultTreeAdapterTypes.Document, marked: NativeMetadata,
-  head: ArticleHeadMetadata, identity: ResponseIdentity, requireClosedScope: boolean, prefixLength: number) {
+  head: ArticleHeadMetadata, identity: ResponseIdentity, requireClosedScope: boolean, prefixLength: number,
+  labourHomeHeadline?: string) {
   if (!identity.unscoped || marked.rejectedScope || !(identity.declared || identity.structured || marked.declaredScope) ||
       head.privateContent) return null;
   const landmarks: MarkedElement[] = [];
   const page = document.childNodes.filter((node): node is MarkedElement => 'tagName' in node);
   let visibleArticleScope = false;
+  let body: MarkedElement | undefined;
   while (page.length) {
     const element = page.pop()!;
     if (!visibleForAdmission(element)) continue;
@@ -390,16 +394,18 @@ function publicArticleEvidence(document: DefaultTreeAdapterTypes.Document, marke
         attribute(element, 'type')?.toLowerCase() === 'password') return null;
     if (metadataExcluded.test(marker) || accessExcluded.test(marker)) continue;
     if (element === marked.imageScope) visibleArticleScope = true;
+    if (element.tagName === 'body') body = element;
     if (element.tagName === 'main' || attribute(element, 'role') === 'main') landmarks.push(element);
     page.push(...elementChildren(element));
   }
-  const scope = visibleArticleScope ? marked.imageScope
-    : !marked.hasArticleScope && landmarks.length === 1 ? landmarks[0] : undefined;
+  const scope = visibleArticleScope ? marked.imageScope : !marked.hasArticleScope && landmarks.length === 1
+    ? landmarks[0] : !marked.hasArticleScope && !landmarks.length && labourHomeHeadline ? body : undefined;
   if (!scope || requireClosedScope && !scope.sourceCodeLocation?.endTag) return null;
   const titles = [head.verifiedHeadline, head.ogTitle, head.twitterTitle, head.htmlTitle,
     marked.declaredScope ? marked.explicitHeadline : null];
   const scoped = Boolean(marked.imageScope);
-  const articleMetadata = Boolean(identity.structured || head.publishedAt || marked.publishedAt || head.articleType);
+  const articleMetadata = Boolean(identity.structured || head.publishedAt || marked.publishedAt || head.articleType ||
+    labourHomeHeadline);
   const headings: MarkedElement[] = [];
   let hasContent = false;
   const elements = [{ element: scope, allowParagraph: true, explicitBody: false }];
@@ -437,8 +443,8 @@ function publicArticleEvidence(document: DefaultTreeAdapterTypes.Document, marke
   }
   const headline = headings.length === 1 ? text(markedText(headings[0]!)) : null;
   // Only current, identity-linked publisher evidence can corroborate this heading.
-  return hasContent && headline && !protectedHeadline(headline) && titles.some(title =>
-    title && (title === headline || normalisePublisherHeadline(title, head.publisher, headline) === headline))
+  return hasContent && headline && !protectedHeadline(headline) && (labourHomeHeadline ? headline === labourHomeHeadline
+    : titles.some(title => title && (title === headline || normalisePublisherHeadline(title, head.publisher, headline) === headline)))
     ? { headline, scope } : null;
 }
 
@@ -760,7 +766,7 @@ export function extractPublisherArticleMetadata(html: string, url: string,
 
 function extractMarkedPublisherMetadata(html: string, url: string, inspection: HeadInspection,
   article?: ArticleIdentity, expectedTitle?: string, verifyAccess = false, requireClosedScope = false,
-  admissionDates = false) {
+  admissionDates = false, labourHomePreferred = false, requireClosedDocument = false) {
   const { metadata, identity } = inspection;
   const titles = [metadata.explicitHeadline, metadata.ogTitle, metadata.htmlTitle, expectedTitle]
     .filter((title): title is string => Boolean(title));
@@ -776,8 +782,17 @@ function extractMarkedPublisherMetadata(html: string, url: string, inspection: H
   const visibleHeadline = headings.length === 1 ? text(markedText(headings[0]!)) : null;
   const restriction = passwordFormMarker(html) ? 3 : head.restriction ||
     ([visibleHeadline, marked.explicitHeadline].some(protectedHeadline) ? 2 : undefined);
-  const publicEvidence = verifyAccess && !restriction
-    ? publicArticleEvidence(document, marked, head, identity, requireClosedScope, html.length) : null;
+  // A Labour Home page can corroborate its H1 outside a semantic article landmark
+  // when both head declarations and the publisher's tenant image identify the article.
+  const tenantImage = labourHomePreferred && article && identity.canonical && identity.openGraph &&
+    previewImageFromPublisherMetadata(head, url, article.source);
+  const labourHomeHeadline = tenantImage && isPublisherTenantImageCdnUrl(tenantImage) ? head.ogTitle ?? undefined : undefined;
+  const documentElement = requireClosedDocument ? document.childNodes.find((node): node is MarkedElement =>
+    'tagName' in node && node.tagName === 'html') : undefined;
+  const closedDocument = documentElement?.sourceCodeLocation?.endTag && elementChildren(documentElement).some(element =>
+    element.tagName === 'body' && element.sourceCodeLocation?.endTag);
+  const publicEvidence = verifyAccess && !restriction && (!requireClosedDocument || closedDocument)
+    ? publicArticleEvidence(document, marked, head, identity, requireClosedScope, html.length, labourHomeHeadline) : null;
   const scoped = publicEvidence && !marked.hasArticleScope
     ? markedArticleMetadata(document, titles, [], identity, admissionDates, publicEvidence.scope) : marked;
   const verifiedHeadline = publicEvidence?.headline ?? visible.verifiedHeadline ?? marked.verifiedHeadline ??
@@ -835,7 +850,7 @@ function visiblePublisherImage(html: string, url: string, source: Pick<Source,
 
 async function readHtmlHead(response: Response, signal: AbortSignal, url: string,
   source: Pick<Source, 'source_key' | 'canonical_domain' | 'image_policy'>,
-  identity: ArticleIdentity, options?: VisibleOptions):
+  identity: ArticleIdentity, options?: VisibleOptions, labourHomePreferred = false):
   Promise<{ metadata: ArticleHeadMetadata; visibleImage: string | null; partialFailure: boolean }> {
   if (!response.body) throw new ScanError('article_head_missing_body');
   const reader = response.body.getReader();
@@ -845,11 +860,14 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
   let head: HeadInspection | undefined;
   let webflow = false;
   let earlyPrefixAt = 32 * 1024;
+  let checkedDocumentEnd = false;
   const accessProbeComplete = () => bytes >= 32 * 1024 || /<\/body\s*>/i.test(html);
-  const finish = (head: HeadInspection, prefix = '', partialFailure = false, requireClosedScope = partialFailure) => {
+  const finish = (head: HeadInspection, prefix = '', partialFailure = false, requireClosedScope = partialFailure,
+    requireClosedDocument = false) => {
     const inspected = prefix
       ? extractMarkedPublisherMetadata(prefix, url, head, identity, options?.expectedTitle,
-        Boolean(options?.verifyAccess), requireClosedScope, Boolean(options?.admissionDates))
+        Boolean(options?.verifyAccess), requireClosedScope, Boolean(options?.admissionDates), labourHomePreferred,
+        requireClosedDocument)
       : { metadata: head.metadata, unscopedImages: head.identity.unscoped,
         imageScope: undefined, hasArticleScope: false };
     const { metadata, unscopedImages } = inspected;
@@ -912,6 +930,12 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
           }
         }
       }
+      if (head && labourHomePreferred && !checkedDocumentEnd && /<\/html\s*>\s*$/i.test(html)) {
+        // Require real closing tags and the full access checks before stopping ahead of EOF.
+        checkedDocumentEnd = true;
+        const result = finish(head, html, false, true, true);
+        if (result.metadata.publicArticle) return result;
+      }
       if (head && options && !options.verifyAccess && (/<\/body\s*>/i.test(html) ||
           !(webflow && options.needHeadline) && bytes >= earlyPrefixAt && bytes < MAX_HEAD_BYTES)) {
         earlyPrefixAt = bytes + 64 * 1024;
@@ -929,8 +953,8 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
       }
     }
   } catch (error) {
-    if (head && options) return finish(head, html, true);
-    if (options) {
+    if (options && !labourHomePreferred) {
+      if (head) return finish(head, html, true);
       const partial = inspectArticleHead(html, url, identity, false, options.admissionDates);
       if (hasPartial(partial.metadata)) return finish(partial, '', true);
     }
@@ -964,20 +988,25 @@ export async function fetchArticleHeadMetadata(article: string | PublisherArticl
   } else {
     target = article;
   }
-  return fetchPublisherArticleMetadata(target, source, async (response, requestUrl, signal, recovered, requestedUrl) => {
+  return fetchPublisherArticleMetadata(target, source, async (response, requestUrl, signal, route, requestedUrl,
+    onReadComplete) => {
+    const recovered = route === 'prohibited_redirect';
+    const labourHomePreferred = route === 'labour_home_preferred_www';
     const identity = { canonicalUrl: target.canonical_url, requestedUrl, source };
-    const visible = options ?? (recovered ? {
+    const defaultVisible = options ?? (route ? {
       enabled: true, needImage: true, needAuthor: false, needDate: false, needHeadline: false,
     } as const : undefined);
+    const visible = labourHomePreferred && defaultVisible ? { ...defaultVisible, verifyAccess: true } : defaultVisible;
     const { metadata, visibleImage, partialFailure } = await readHtmlHead(response,
-      signal, requestUrl, source, identity, visible);
+      signal, requestUrl, source, identity, visible, labourHomePreferred);
+    onReadComplete?.();
     if (metadata.restriction) return { ...metadata, previewUrl: null, previewError: 'publisher_restriction',
       checkedAt: new Date().toISOString(), partialFailure, recovered };
     const candidates = [metadata.ogImage, metadata.twitterImage, ...(metadata.structuredImages ?? [])]
       .filter((value): value is string => Boolean(value));
     let preview = previewImageFromPublisherMetadata(metadata, requestUrl, source) ?? visibleImage;
     const identitySafe = !metadata.identityDiagnostic || metadata.identityDiagnostic === 'metadata_identity_slash_verified';
-    if (!preview && !options && !recovered && identitySafe) {
+    if (!preview && !options && !route && identitySafe) {
       try {
         preview = await fetchArticleVisiblePreviewImage(requestUrl, source, fetch, requireAllowedUrl,
           (html, finalUrl) => {
@@ -990,7 +1019,7 @@ export async function fetchArticleHeadMetadata(article: string | PublisherArticl
       }
       catch { /* Legacy preview caller treats visible image as optional. */ }
     }
-    if (!preview && !options && !recovered && identitySafe && source.source_key === 'dsawsp') {
+    if (!preview && !options && !route && identitySafe && source.source_key === 'dsawsp') {
       try {
         preview = await fetchDsawspArticlePreviewImage(requestUrl, source, async (input, init) => {
           if (requireAllowedUrl) await requireAllowedUrl(String(input));
@@ -998,7 +1027,7 @@ export async function fetchArticleHeadMetadata(article: string | PublisherArticl
         });
       } catch { /* Publisher-specific visible image is optional. */ }
     }
-    if (preview && isCnaImageCdnUrl(preview) && requireAllowedUrl) {
+    if (preview && requiresImageDomainCheck(preview) && requireAllowedUrl) {
       try { await requireAllowedUrl(preview); }
       catch (error) {
         if (!(error instanceof HttpError) || !error.message.startsWith('publisher_domain_blocked:')) throw error;
@@ -1018,7 +1047,14 @@ export async function fetchArticleHeadMetadata(article: string | PublisherArticl
     } else if (!preview && identitySafe) previewError = 'preview_image_metadata_missing';
     return { ...metadata, previewUrl: preview, previewError,
       checkedAt: new Date().toISOString(), partialFailure, recovered };
-  }, { requireAllowedUrl, revalidate: options?.revalidate });
+  }, { requireAllowedUrl, revalidate: options?.revalidate,
+    verifyLabourHomePreferred: metadata => ({
+      identity_verified: Boolean(!metadata.identityDiagnostic && metadata.accessIdentityVerified),
+      public_article_verified: Boolean(!metadata.restriction && !metadata.partialFailure && metadata.publicArticle &&
+        metadata.verifiedHeadline && ![metadata.verifiedHeadline, metadata.htmlTitle, metadata.ogTitle]
+          .some(title => title && softErrorHeadline.test(title))),
+    }),
+  });
 }
 
 export async function discoverArticleHeadPreviewMetadata(article: DiscoveredArticle,

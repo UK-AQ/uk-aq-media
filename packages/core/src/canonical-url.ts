@@ -110,8 +110,24 @@ const webflowPreviewDirectories: Readonly<Record<string, string>> = {
 const CNA_IMAGE_HOST = 'dam.mediacorp.sg';
 const CNA_IMAGE_NAMESPACE = '/mediacorp/cna/image/';
 
-export function isCnaImageCdnUrl(url: string): boolean {
-  return new URL(url).hostname === CNA_IMAGE_HOST;
+const publisherTenantImageCdns = new Map([
+  ['content.presspage.com', {
+    publisher: 'manchester.ac.uk',
+    path: /^\/uploads\/1369\/(?:[^/]+\/)*[^/]+$/,
+  }],
+  ['assets.nationbuilder.com', {
+    publisher: 'labourhome.co.uk',
+    path: /^\/labourhome\/pages\/[0-9]+\/meta_images\/original\/[^/]+$/,
+  }],
+]);
+
+export function isPublisherTenantImageCdnUrl(url: string): boolean {
+  return publisherTenantImageCdns.has(new URL(url).hostname);
+}
+
+export function requiresImageDomainCheck(url: string): boolean {
+  const { hostname } = new URL(url);
+  return hostname === CNA_IMAGE_HOST || publisherTenantImageCdns.has(hostname);
 }
 
 function exactPreviewImageUrl(raw: unknown, hostnames: readonly string[]): string | null {
@@ -130,9 +146,23 @@ function exactPreviewImageUrl(raw: unknown, hostnames: readonly string[]): strin
 export function remotePreviewUrl(raw: unknown, source: PublisherDomainInput, baseUrl?: string): string | null {
   if (typeof raw !== 'string' || raw.length > 2048) return null;
   let candidate = raw;
-  if (baseUrl && !/^[a-z][a-z\d+.-]*:/i.test(raw)) {
-    try { candidate = raw.startsWith('//') ? new URL(baseUrl).protocol + raw : new URL(raw, baseUrl).href; }
-    catch { return null; }
+  let url: URL;
+  try {
+    if (baseUrl && !/^[a-z][a-z\d+.-]*:/i.test(raw)) {
+      candidate = raw.startsWith('//') ? new URL(baseUrl).protocol + raw : new URL(raw, baseUrl).href;
+    }
+    url = new URL(candidate);
+  } catch { return null; }
+  const tenantCdn = publisherTenantImageCdns.get(url.hostname);
+  if (tenantCdn) {
+    // Check the raw path before URL parsing can collapse dot segments.
+    // Check the literal authority so even an explicit default port is rejected.
+    const rawPath = raw.split(/[?#]/, 1)[0]!;
+    return typeof source !== 'string' && normaliseDomain(source.canonical_domain) === tenantCdn.publisher &&
+      candidate.toLowerCase().startsWith(`https://${url.hostname}/`) &&
+      !/[\s\u0000-\u001f\u007f#]/.test(raw) &&
+      !/\\|%(?:2e|2f|5c|25)|(?:^|\/)\.{1,2}(?:\/|$)/i.test(rawPath) &&
+      tenantCdn.path.test(url.pathname) ? candidate : null;
   }
   const publisherUrl = publisherHttpsUrl(candidate, source);
   if (publisherUrl || typeof source === 'string') return publisherUrl;

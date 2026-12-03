@@ -1,13 +1,14 @@
 import { threadsArticleState } from './threads';
 import {
-  ArticleStatus, AuthorRuleSchema, fetchRemotePreviewImage, HttpError, ImagePolicy,
+  ArticleStatus, AuthorRuleSchema, HttpError, ImagePolicy,
   PublicationPolicy, domainBlockedSql, domainBoundarySql, normalisedHostnameSql,
   publisherAdmissionSql, publisherDomainsSql, requirePublisherDomainAllowed,
   BLUESKY_IN_PROGRESS_SQL, blueskyPublicationStatusLabel,
   canonicalizeUrl, canonicalUrlHash, guardianRemotePreviewUrl, json,
-  hasPermittedPresentationImage, indexSyndicationHashes, loadSource, localCopyPermissionsMatch, MAX_LOCAL_IMAGE_BYTES,
-  isCnaImageCdnUrl, normaliseArticleAuthorForStorage, permitsImageMetadata, publisherHttpsUrl,
-  readBoundedImageResponse, reconcileHomepageLatestSix, reconcileHomepageLatestSixStatement,
+  hasPermittedPresentationImage, indexSyndicationHashes, loadSource, localCopyPermissionsMatch,
+  isPublisherTenantImageCdnUrl, normaliseArticleAuthorForStorage, permitsImageMetadata, publisherHttpsUrl,
+  requiresImageDomainCheck,
+  readBoundedImageResponse, readRemotePreviewImage, reconcileHomepageLatestSix, reconcileHomepageLatestSixStatement,
   sourcePresentationPlaceholderPath,
   remotePreviewUrl, storeLocalImage, validateLocalImageBytes, z,
   SourceSchema, reviewHeadlineClass,
@@ -30,8 +31,6 @@ import { mutateSourceDomainBlock, previewInitialDomainCleanup, executeInitialDom
   from './source-domain-blocks';
 
 const MAX_BODY_BYTES = 16 * 1024;
-const MAX_IMAGE_BYTES = MAX_LOCAL_IMAGE_BYTES;
-const FETCH_TIMEOUT_MS = 10_000;
 const MAX_LIMIT = 50;
 
 const ArticleSort = z.enum([
@@ -1156,7 +1155,7 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
       : remotePreviewUrl(parsed.data.preview_image_url, source)) : null;
   if (parsed.data.preview_image_url && !preview) throw new HttpError(400, 'invalid_preview_image_url');
   const targets = [identity.canonicalUrl, parsed.data.url];
-  if (preview && isCnaImageCdnUrl(preview)) {
+  if (preview && requiresImageDomainCheck(preview)) {
     await requirePublisherDomainAllowed(db, preview);
     targets.push(preview);
   }
@@ -1168,18 +1167,25 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
   const existingHold = admissionDetails(await loadAdmission(db, identity.hash));
   if (existingHold) return json({ error: 'publisher_admission_held', admission_hold: existingHold }, 409);
 
-  // The form may propose a publisher-origin compact title. Reconfirm its provenance
-  // with the bounded resolver before persisting it as publisher metadata.
+  // Reconfirm that a submitted tenant CDN image was published for this article.
+  // The tenant path establishes publisher ownership and can contain other articles' images.
+  const verifyPreview = preview !== null && isPublisherTenantImageCdnUrl(preview);
+  if (verifyPreview && source.content_fetch_policy === 'discovery_metadata_only') {
+    throw new HttpError(409, 'article_head_not_permitted');
+  }
   let metadata: PublisherMetadata | null = null;
-  if (parsed.data.publisher_display_title) {
+  if (parsed.data.publisher_display_title || verifyPreview) {
     try {
       metadata = await fetchMetadata(db, null, { canonical_url: identity.canonicalUrl, original_url: parsed.data.url },
         source, { title: parsed.data.title, author: parsed.data.author ?? null,
-          published_at: parsed.data.published_at ?? null, image_url: preview }, url => targets.push(url));
+          published_at: parsed.data.published_at ?? null, image_url: verifyPreview ? null : preview },
+        url => targets.push(url));
     } catch (error) {
-      if (error instanceof HttpError && error.message.startsWith('publisher_domain_blocked:')) throw error;
+      if (verifyPreview ||
+          error instanceof HttpError && error.message.startsWith('publisher_domain_blocked:')) throw error;
     }
   }
+  if (verifyPreview && metadata?.image_url !== preview) throw new HttpError(409, 'metadata_proposal_changed');
   const compact = metadata?.compact_title && metadata.compact_title === parsed.data.publisher_display_title
     ? metadata.compact_title : null;
   const statements: D1PreparedStatement[] = [];
@@ -1216,7 +1222,8 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, ?, ?, ?
     WHERE ${publisherAdmissionSql(targets)}
       AND EXISTS (SELECT 1 FROM media_sources s WHERE s.source_key = ? AND s.retired_at IS NULL
-        AND s.image_policy = ? AND s.canonical_domain = ?)
+        AND s.image_policy = ? AND s.canonical_domain = ?
+        ${verifyPreview ? "AND s.content_fetch_policy != 'discovery_metadata_only'" : ''})
       AND ${admissionOpenSql('?')}`)
     .bind(sourceKey, identity.canonicalUrl, identity.hash, parsed.data.url,
       cleanText(parsed.data.title, 1000), publisher, author,
@@ -1309,8 +1316,10 @@ async function metadataProposals(db: D1Database, row: MetadataArticle, targets: 
   const observedHeadline = metadata.provider_headlines?.find(value => value === currentHeadline ||
     normalisePublisherHeadline(value, metadata.publisher) === currentHeadline);
   const possibleBranding = /(?:\|| [–—-] |: )\s*\S/.test(observedHeadline ?? '');
+  const verifiedLabourHomePlaceholder = row.canonical_domain === 'labourhome.co.uk' && currentHeadline === 'Labour Home' &&
+    metadata.access_identity_verified && metadata.public_article;
   const verifiedCorrection = !row.protected_title && verifiedHeadline && verifiedHeadline !== currentHeadline &&
-    verifiedHeadline !== exactHeadline && observedHeadline &&
+    verifiedHeadline !== exactHeadline && (observedHeadline || verifiedLabourHomePlaceholder) &&
     (metadata.verified_headline_publisher || !possibleBranding)
     ? proposal(row.title, verifiedHeadline) : null;
   const changes = {
@@ -1756,27 +1765,10 @@ async function adminImage(env: MediaAdminEnv, id: number): Promise<Response> {
     headers.set('X-Content-Type-Options', 'nosniff');
     return new Response(assetResponse.body, { status: 200, headers });
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-  try {
-    const imageFetch = await fetchRemotePreviewImage(imageUrl, row, controller.signal, fetch,
-      url => requirePublisherDomainAllowed(env.MEDIA_DB, url));
-    if (!imageFetch.response) {
-      throw new HttpError(imageFetch.failure === 'timeout' ? 504 : 502, 'image_upstream_failed');
-    }
-    const upstream = imageFetch.response;
-    if (!upstream.ok || (upstream.status >= 300 && upstream.status < 400)) {
-      await upstream.body?.cancel(); throw new HttpError(502, 'image_upstream_failed');
-    }
-    const type = upstream.headers.get('Content-Type')?.split(';', 1)[0]?.trim().toLowerCase();
-    if (!type?.startsWith('image/')) { await upstream.body?.cancel(); throw new HttpError(415, 'invalid_image_content_type'); }
-    const declared = Number(upstream.headers.get('Content-Length') ?? 0);
-    if (declared > MAX_IMAGE_BYTES) { await upstream.body?.cancel(); throw new HttpError(413, 'image_too_large'); }
-    const bytes = await upstream.arrayBuffer();
-    if (bytes.byteLength > MAX_IMAGE_BYTES) throw new HttpError(413, 'image_too_large');
-    return new Response(bytes, { headers: { 'Content-Type': type, 'Cache-Control': 'private, max-age=300',
-      'Content-Security-Policy': "default-src 'none'", 'X-Content-Type-Options': 'nosniff' } });
-  } finally { clearTimeout(timer); }
+  const { bytes, contentType } = await readRemotePreviewImage(imageUrl, row,
+    url => requirePublisherDomainAllowed(env.MEDIA_DB, url));
+  return new Response(bytes, { headers: { 'Content-Type': contentType, 'Cache-Control': 'private, max-age=300',
+    'Content-Security-Policy': "default-src 'none'", 'X-Content-Type-Options': 'nosniff' } });
 }
 
 function sourceCanEnable(source: SourceRow,

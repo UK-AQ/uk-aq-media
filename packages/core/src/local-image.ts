@@ -45,7 +45,7 @@ export function normaliseLocalImageContentType(value: string | null): LocalImage
     ? type as LocalImageContentType : null;
 }
 
-function detectedImageType(bytes: Uint8Array): LocalImageContentType | null {
+export function detectedImageType(bytes: Uint8Array): LocalImageContentType | null {
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
     return 'image/jpeg';
   }
