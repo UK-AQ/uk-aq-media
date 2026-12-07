@@ -850,7 +850,7 @@ function visiblePublisherImage(html: string, url: string, source: Pick<Source,
 
 async function readHtmlHead(response: Response, signal: AbortSignal, url: string,
   source: Pick<Source, 'source_key' | 'canonical_domain' | 'image_policy'>,
-  identity: ArticleIdentity, options?: VisibleOptions, labourHomePreferred = false):
+  identity: ArticleIdentity, options?: VisibleOptions, labourHomePreferred = false, cardTextOnly = false):
   Promise<{ metadata: ArticleHeadMetadata; visibleImage: string | null; partialFailure: boolean }> {
   if (!response.body) throw new ScanError('article_head_missing_body');
   const reader = response.body.getReader();
@@ -894,9 +894,10 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
       const { value, done } = await reader.read();
       if (done) {
         if (head) return finish(head, html);
-        if (options) {
-          const partial = inspectArticleHead(html, url, identity, false, options.admissionDates);
-          if (hasPartial(partial.metadata)) return finish(partial);
+        if (options || cardTextOnly) {
+          const partial = inspectArticleHead(html, url, identity, false, options?.admissionDates);
+          if (options ? hasPartial(partial.metadata) :
+            partial.identity.unscoped && hasSufficientEarlyMetadata(partial.metadata)) return finish(partial);
         }
         throw new ScanError('article_head_incomplete');
       }
@@ -916,7 +917,9 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
               (!options.needAuthor || fields.author) && (!options.needDate || fields.publishedAt) &&
               (!options.needHeadline || !webflow && fields.explicitHeadline) &&
               (!options.needImage || previewImageFromPublisherMetadata(fields, url, source))) return finish(head, html);
-        } else {
+        } else if (!cardTextOnly || body) {
+          // Card text can wait for a head boundary. Parsing each growing prefix
+          // repeatedly reads the same markup, structured data and identity evidence.
           const partial = inspectArticleHead(headOnly, url, identity, false, options?.admissionDates);
           webflow = Boolean(options && webflowMarkers(headOnly));
           if (body && (webflow || options)) {
@@ -949,6 +952,9 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
         if (head) return finish(head, html, false, true);
         const partial = inspectArticleHead(html, url, identity, false, options?.admissionDates);
         if (options && hasPartial(partial.metadata)) return finish(partial);
+        if (cardTextOnly && partial.identity.unscoped && hasSufficientEarlyMetadata(partial.metadata)) {
+          return finish(partial);
+        }
         throw new ScanError('article_head_too_large');
       }
     }
@@ -968,13 +974,15 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
 
 export async function fetchArticleHeadMetadata(article: string | PublisherArticleMetadataTarget,
   source: Pick<Source, 'source_key' | 'canonical_domain' | 'image_policy'>,
-  requireAllowedUrl?: (url: string) => Promise<void>, options?: VisibleOptions):
+  requireAllowedUrl?: (url: string) => Promise<void>, options?: VisibleOptions | { cardTextOnly: true }):
   Promise<ArticleHeadMetadata & { previewUrl: string | null; previewError: string | null;
     checkedAt: string; partialFailure: boolean; recovered: boolean }> {
+  const cardTextOnly = Boolean(options && 'cardTextOnly' in options);
+  const visibleOptions = options && 'enabled' in options ? options : undefined;
   // The shared editorial/discovery resolver opts in. Legacy consumers retain
   // their own permissions, including the social-card description path.
   if ((source.image_policy !== 'remote_preview' &&
-      !(source.image_policy === 'local_copy_permitted' && options?.allowLocalCopyMetadata)) ||
+      !(source.image_policy === 'local_copy_permitted' && visibleOptions?.allowLocalCopyMetadata)) ||
       ['the-guardian', 'openaq', 'global-action-plan'].includes(source.source_key)) {
     throw new ScanError('article_head_not_permitted');
   }
@@ -993,14 +1001,16 @@ export async function fetchArticleHeadMetadata(article: string | PublisherArticl
     const recovered = route === 'prohibited_redirect';
     const labourHomePreferred = route === 'labour_home_preferred_www';
     const identity = { canonicalUrl: target.canonical_url, requestedUrl, source };
-    const defaultVisible = options ?? (route ? {
-      enabled: true, needImage: true, needAuthor: false, needDate: false, needHeadline: false,
+    const defaultVisible = visibleOptions ?? (route ? {
+      // Keep the existing prefix completion boundary for HTTPS redirect recovery.
+      enabled: true, needImage: !cardTextOnly || recovered, needAuthor: false, needDate: false, needHeadline: false,
     } as const : undefined);
     const visible = labourHomePreferred && defaultVisible ? { ...defaultVisible, verifyAccess: true } : defaultVisible;
     const { metadata, visibleImage, partialFailure } = await readHtmlHead(response,
-      signal, requestUrl, source, identity, visible, labourHomePreferred);
+      signal, requestUrl, source, identity, visible, labourHomePreferred, cardTextOnly);
     onReadComplete?.();
-    if (metadata.restriction) return { ...metadata, previewUrl: null, previewError: 'publisher_restriction',
+    if (metadata.restriction || cardTextOnly) return { ...metadata, previewUrl: null,
+      previewError: metadata.restriction ? 'publisher_restriction' : null,
       checkedAt: new Date().toISOString(), partialFailure, recovered };
     const candidates = [metadata.ogImage, metadata.twitterImage, ...(metadata.structuredImages ?? [])]
       .filter((value): value is string => Boolean(value));
@@ -1047,7 +1057,7 @@ export async function fetchArticleHeadMetadata(article: string | PublisherArticl
     } else if (!preview && identitySafe) previewError = 'preview_image_metadata_missing';
     return { ...metadata, previewUrl: preview, previewError,
       checkedAt: new Date().toISOString(), partialFailure, recovered };
-  }, { requireAllowedUrl, revalidate: options?.revalidate,
+  }, { requireAllowedUrl, revalidate: visibleOptions?.revalidate,
     verifyLabourHomePreferred: metadata => ({
       identity_verified: Boolean(!metadata.identityDiagnostic && metadata.accessIdentityVerified),
       public_article_verified: Boolean(!metadata.restriction && !metadata.partialFailure && metadata.publicArticle &&

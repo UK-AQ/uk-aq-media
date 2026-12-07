@@ -1,9 +1,11 @@
 import {
-  BLUESKY_HANDLE, BLUESKY_THUMBNAIL_BYTES, MAX_LOCAL_IMAGE_BYTES,
+  BLUESKY_HANDLE, BLUESKY_POSTING_STALE_MS, BLUESKY_RECONCILIATION_REQUIRED, BLUESKY_THUMBNAIL_BYTES,
+  BLUESKY_UNCONFIRMED_DISPATCH_SQL, MAX_LOCAL_IMAGE_BYTES,
   deterministicTid, fetchRemotePreviewImage,
   isBlueskyWakeup, readBoundedImageResponse, remotePreviewUrl, renderBlueskyPost,
   reconcileHomepageLatestSix, storeLocalImage, validateLocalImageBytes,
   reconcileBlueskyPublications, scheduleBlueskyWake, claimBlueskyWake, completeBlueskyWake,
+  renewBlueskyWake,
   requirePublisherDomainAllowed,
   type Source,
 } from '@uk-aq-media/core';
@@ -11,8 +13,10 @@ import { fetchArticleHeadMetadata, type ArticleHeadMetadata } from '@uk-aq-media
 
 type Settings = { publishing_enabled: number; activation_event_id: number | null;
   cooldown_seconds: number; default_message_template: string; last_successful_post_at: string | null };
-type Publication = { id: number; article_id: number; publication_key: string; status: string;
-  publication_reason: string; attempt_count: number; record_key: string | null; created_at: string };
+type Publication = { id: number; article_id: number; publication_reason: string;
+  attempt_count: number; record_key: string | null; created_at: string;
+  remote_request_started_at: string | null; last_error_code: string | null;
+  next_attempt_at: string | null; unconfirmed_dispatch_at: string | null };
 type Article = { canonical_url: string; original_url: string; title: string;
   publisher: string; og_image_url: string | null; image_policy: string; source_key: string;
   canonical_domain: string; source_image_policy: Source['image_policy']; social_handle: string | null;
@@ -22,9 +26,15 @@ type Article = { canonical_url: string; original_url: string; title: string;
 
 const XRPC = 'https://bsky.social/xrpc/';
 const MAX_ATTEMPTS = 5;
+// The initial delivery plus the Bluesky consumer's five configured retries.
+export const BLUESKY_WAKE_MAX_DELIVERIES = 6;
 const XRPC_TIMEOUT_MS = 15_000;
 const MAX_XRPC_JSON_BYTES = 256 * 1024;
-const STALE_CLAIM_MS = 10 * 60 * 1000;
+
+const RECONCILIATION_PENDING = 'bluesky_reconciliation_pending';
+const RECONCILING = 'bluesky_reconciling';
+const RECORD_UNVERIFIED = 'bluesky_record_unverified';
+const CLAIM_OWNER = "id = ? AND status = 'posting' AND last_attempted_at = ? AND attempt_count = ?";
 
 export class PublicationError extends Error {
   constructor(readonly code: string, readonly transient = false) { super(code); }
@@ -43,6 +53,7 @@ export function thumbnailFetchDiagnostic(
 
 export function externalCardText(articleTitle: string,
   metadata?: ArticleHeadMetadata): { title: string; description: string } {
+  if (metadata?.restriction) return { title: articleTitle, description: '' };
   return {
     title: metadata?.ogTitle ?? metadata?.twitterTitle ?? metadata?.htmlTitle ?? articleTitle,
     description: metadata?.ogDescription ?? metadata?.twitterDescription ??
@@ -50,22 +61,28 @@ export function externalCardText(articleTitle: string,
   };
 }
 
-async function loadExternalCardText(db: D1Database, article: Article): Promise<{
+async function loadExternalCardText(db: D1Database, article: Article, log?: PublicationStage): Promise<{
   title: string; description: string;
 }> {
+  log?.('external_card_metadata');
   try {
     const metadata = await fetchArticleHeadMetadata(article, {
       source_key: article.source_key,
       canonical_domain: article.canonical_domain,
       image_policy: article.source_image_policy,
-    }, url => requirePublisherDomainAllowed(db, url));
+    }, url => requirePublisherDomainAllowed(db, url), { cardTextOnly: true });
+    log?.('external_card_metadata_finished', { outcome: metadata.restriction ? 'restricted' : 'read' });
     return externalCardText(article.title, metadata);
   } catch {
+    log?.('external_card_metadata_finished', { outcome: 'unavailable' });
     return externalCardText(article.title);
   }
 }
 
 type XrpcResult = { status: number; ok: boolean; body: unknown };
+type BlueskyAuth = { accessJwt: string; did: string };
+type BlueskyPost = { uri: string; cid: string; createdAt: string };
+type PublicationStage = (stage: string, details?: Record<string, string | number>) => void;
 
 export function isTransientXrpcStatus(status: number): boolean {
   return status === 429 || status >= 500;
@@ -99,6 +116,10 @@ async function boundedJson(response: Response): Promise<unknown> {
 
 async function boundedBytes(response: Response, limit: number): Promise<ArrayBuffer> {
   if (!response.body) return new ArrayBuffer(0);
+  if (Number(response.headers.get('content-length')) > limit) {
+    try { await response.body.cancel(); } catch { /* best effort */ }
+    throw new PublicationError('thumbnail_too_large');
+  }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let length = 0;
@@ -121,18 +142,22 @@ async function boundedBytes(response: Response, limit: number): Promise<ArrayBuf
 }
 
 export async function xrpc(path: string, init: RequestInit,
-  timeoutMs = XRPC_TIMEOUT_MS): Promise<XrpcResult> {
+  timeoutMs = XRPC_TIMEOUT_MS, unreadableSuccessCode?: string): Promise<XrpcResult> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  let response: Response | undefined;
   try {
-    const response = await fetch(`${XRPC}${path}`, { ...init, signal: controller.signal });
+    response = await fetch(`${XRPC}${path}`, { ...init, signal: controller.signal });
     return { status: response.status, ok: response.ok, body: await boundedJson(response) };
   }
-  catch { throw new PublicationError('bluesky_api_transient', true); }
+  catch {
+    if (response?.ok && unreadableSuccessCode) throw new PublicationError(unreadableSuccessCode);
+    throw new PublicationError('bluesky_api_transient', true);
+  }
   finally { clearTimeout(timeout); }
 }
 
-export async function authenticate(password: string): Promise<{ accessJwt: string; did: string }> {
+export async function authenticate(password: string): Promise<BlueskyAuth> {
   const response = await xrpc('com.atproto.server.createSession', { method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ identifier: BLUESKY_HANDLE, password }) });
@@ -155,11 +180,13 @@ type BlueskyThumbnail = { bytes: ArrayBuffer; type: string };
 // do not approximate 16:9 or its byte length exceeds the Bluesky blob limit.
 // Keep publisher bytes unchanged in D1/R2/public image caches.
 async function prepareBlueskyThumbnail(env: MediaDiscoveryEnv,
-  original: BlueskyThumbnail): Promise<BlueskyThumbnail> {
+  original: BlueskyThumbnail, log?: PublicationStage): Promise<BlueskyThumbnail> {
   if (!env.IMAGES) throw new PublicationError('thumbnail_transform_unavailable');
+  log?.('image_inspection', { input_bytes: original.bytes.byteLength });
+  const image = new Blob([original.bytes]);
   let info;
   try {
-    info = await env.IMAGES.info(new Blob([original.bytes]).stream());
+    info = await env.IMAGES.info(image.stream());
   } catch {
     throw new PublicationError('thumbnail_invalid');
   }
@@ -171,6 +198,7 @@ async function prepareBlueskyThumbnail(env: MediaDiscoveryEnv,
   const { width, height } = info;
   if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) ||
       width < 2 || height < 2) throw new PublicationError('thumbnail_invalid');
+  log?.('image_inspected', { width, height });
   const ratioDeviation = Math.abs((width / height) / (16 / 9) - 1);
   if (ratioDeviation <= 0.015 && original.bytes.byteLength < BLUESKY_THUMBNAIL_BYTES) {
     return original;
@@ -186,8 +214,9 @@ async function prepareBlueskyThumbnail(env: MediaDiscoveryEnv,
     const targetWidth = Math.max(2, Math.min(pass.maximumWidth, width,
       Math.floor(height * 16 / 9)));
     const targetHeight = Math.max(1, Math.round(targetWidth * 9 / 16));
+    log?.('image_transformation', { width: targetWidth, height: targetHeight, quality: pass.quality });
     try {
-      const output = await env.IMAGES.input(new Blob([original.bytes]).stream())
+      const output = await env.IMAGES.input(image.stream())
         .transform({ width: targetWidth, height: targetHeight,
           fit: 'crop', gravity: 'center' })
         .output({ format: 'image/jpeg', quality: pass.quality, anim: false });
@@ -199,6 +228,7 @@ async function prepareBlueskyThumbnail(env: MediaDiscoveryEnv,
       }
       const bytes = await boundedBytes(response, BLUESKY_THUMBNAIL_BYTES);
       if (!bytes.byteLength) throw new PublicationError('thumbnail_transform_failed');
+      log?.('image_transformed', { output_bytes: bytes.byteLength });
       return { bytes, type: 'image/jpeg' };
     } catch (error) {
       if (error instanceof PublicationError && error.code === 'thumbnail_too_large') continue;
@@ -210,17 +240,17 @@ async function prepareBlueskyThumbnail(env: MediaDiscoveryEnv,
 }
 
 export async function loadThumbnail(env: MediaDiscoveryEnv,
-  article: Omit<Article, 'original_url'>): Promise<{ bytes: ArrayBuffer; type: string }> {
-  if (!article.og_image_url || !remotePreviewUrl(article.og_image_url, article)) {
-    throw new PublicationError('thumbnail_missing');
-  }
+  article: Omit<Article, 'original_url'>, log?: PublicationStage): Promise<BlueskyThumbnail> {
+  if (!article.og_image_url) throw new PublicationError('thumbnail_missing');
   const remotePreview = article.image_policy === 'remote_preview' &&
     article.source_image_policy === 'remote_preview';
   const localCopy = article.image_policy === 'local_copy_permitted' &&
     article.source_image_policy === 'local_copy_permitted';
   if (!remotePreview && !localCopy) throw new PublicationError('thumbnail_missing');
+  if (!remotePreviewUrl(article.og_image_url, article)) throw new PublicationError('thumbnail_invalid');
   if (localCopy && article.local_image_object_key &&
       article.local_image_source_url === article.og_image_url && article.local_image_content_type) {
+    log?.('thumbnail_retrieval', { source: 'storage' });
     const object = await env.MEDIA_IMAGES.get(article.local_image_object_key);
     if (object) {
       try {
@@ -228,13 +258,14 @@ export async function loadThumbnail(env: MediaDiscoveryEnv,
           new Uint8Array(await object.arrayBuffer()), article.local_image_content_type);
         return prepareBlueskyThumbnail(env, {
           bytes: validated.bytes.buffer as ArrayBuffer, type: validated.contentType,
-        });
+        }, log);
       } catch (error) {
         if (error instanceof PublicationError) throw error;
         throw new PublicationError('thumbnail_invalid');
       }
     }
   }
+  log?.('thumbnail_retrieval', { source: 'publisher' });
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10_000);
   try {
@@ -253,14 +284,9 @@ export async function loadThumbnail(env: MediaDiscoveryEnv,
         await fetched.response.body?.cancel();
         throw new PublicationError('thumbnail_invalid');
       }
-      const declared = Number(fetched.response.headers.get('content-length') ?? 0);
-      if (declared > MAX_LOCAL_IMAGE_BYTES) {
-        await fetched.response.body?.cancel();
-        throw new PublicationError('thumbnail_too_large');
-      }
       const bytes = await boundedBytes(fetched.response, MAX_LOCAL_IMAGE_BYTES);
       if (!bytes.byteLength) throw new PublicationError('thumbnail_invalid');
-      return prepareBlueskyThumbnail(env, { bytes, type });
+      return prepareBlueskyThumbnail(env, { bytes, type }, log);
     }
     let validated;
     try {
@@ -283,7 +309,7 @@ export async function loadThumbnail(env: MediaDiscoveryEnv,
     }
     return prepareBlueskyThumbnail(env, {
       bytes: validated.bytes.buffer as ArrayBuffer, type: validated.contentType,
-    });
+    }, log);
   } catch (error) {
     if (controller.signal.aborted) throw new PublicationError('thumbnail_timeout', true);
     if (error instanceof PublicationError) throw error;
@@ -306,19 +332,40 @@ async function uploadBlob(auth: { accessJwt: string }, thumbnail: { bytes: Array
   return body.blob;
 }
 
-async function createOrReadPost(auth: { accessJwt: string; did: string }, rkey: string,
-  record: Record<string, unknown>): Promise<{ uri: string; cid: string; createdAt: string }> {
+function postReference(auth: BlueskyAuth, rkey: string, body: unknown): Pick<BlueskyPost, 'uri' | 'cid'> | null {
   const expectedUri = `at://${auth.did}/app.bsky.feed.post/${rkey}`;
-  const reference = (body: unknown): { uri: string; cid: string } => {
-    const value = body as { uri?: unknown; cid?: unknown } | null;
-    if (!value || value.uri !== expectedUri || typeof value.cid !== 'string' ||
-        !value.cid || value.cid.length > 200) {
-      // A successful write with an unusable response must retry the same rkey so
-      // the existing-record reconciliation path can close the crash window.
-      throw new PublicationError('bluesky_api_transient', true);
-    }
-    return { uri: value.uri, cid: value.cid };
-  };
+  const value = body as { uri?: unknown; cid?: unknown } | null;
+  if (!value || value.uri !== expectedUri || typeof value.cid !== 'string' ||
+      !value.cid || value.cid.length > 200) return null;
+  return { uri: value.uri, cid: value.cid };
+}
+
+async function readPost(auth: BlueskyAuth, rkey: string, canonicalUrl: string): Promise<BlueskyPost | null> {
+  const query = new URLSearchParams({ repo: auth.did, collection: 'app.bsky.feed.post', rkey });
+  const response = await xrpc(`com.atproto.repo.getRecord?${query}`, {
+    headers: { Authorization: `Bearer ${auth.accessJwt}` },
+  }, XRPC_TIMEOUT_MS, RECORD_UNVERIFIED);
+  const body = response.body as { value?: unknown; error?: unknown } | null;
+  if (!response.ok) {
+    if ((response.status === 400 || response.status === 404) && body?.error === 'RecordNotFound') return null;
+    throw new PublicationError('bluesky_api_transient', true);
+  }
+  const reference = postReference(auth, rkey, body);
+  const value = body?.value as { $type?: unknown; text?: unknown; createdAt?: unknown;
+    embed?: { $type?: unknown; external?: { uri?: unknown; title?: unknown; description?: unknown } } } | null;
+  const external = value?.embed?.external;
+  // The occupied key is safe to adopt only when the original external card identifies this article.
+  if (!reference || value?.$type !== 'app.bsky.feed.post' || typeof value.text !== 'string' ||
+      typeof value.createdAt !== 'string' || Number.isNaN(Date.parse(value.createdAt)) ||
+      value.embed?.$type !== 'app.bsky.embed.external' || external?.uri !== canonicalUrl ||
+      typeof external.title !== 'string' || typeof external.description !== 'string') {
+    throw new PublicationError(RECORD_UNVERIFIED);
+  }
+  return { ...reference, createdAt: new Date(value.createdAt).toISOString() };
+}
+
+async function createOrReadPost(auth: BlueskyAuth, rkey: string,
+  record: Record<string, unknown>, canonicalUrl: string, log?: PublicationStage): Promise<BlueskyPost> {
   const response = await xrpc('com.atproto.repo.createRecord', { method: 'POST',
     headers: { Authorization: `Bearer ${auth.accessJwt}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ repo: auth.did, collection: 'app.bsky.feed.post', rkey, record }) });
@@ -327,7 +374,9 @@ async function createOrReadPost(auth: { accessJwt: string; did: string }, rkey: 
     if (typeof createdAt !== 'string' || Number.isNaN(Date.parse(createdAt))) {
       throw new PublicationError('publication_state_conflict');
     }
-    return { ...reference(response.body), createdAt: new Date(createdAt).toISOString() };
+    const reference = postReference(auth, rkey, response.body);
+    if (!reference) throw new PublicationError('bluesky_api_transient', true);
+    return { ...reference, createdAt: new Date(createdAt).toISOString() };
   }
   if (isTransientXrpcStatus(response.status)) {
     throw new PublicationError('bluesky_api_transient', true);
@@ -335,42 +384,65 @@ async function createOrReadPost(auth: { accessJwt: string; did: string }, rkey: 
   // A retry after the remote write/D1 crash window receives an existing-record
   // conflict. Read that exact deterministic record before declaring success.
   if (response.status === 400 || response.status === 409) {
-    const query = new URLSearchParams({ repo: auth.did, collection: 'app.bsky.feed.post', rkey });
-    const existing = await xrpc(`com.atproto.repo.getRecord?${query}`, {
-      headers: { Authorization: `Bearer ${auth.accessJwt}` },
-    });
-    if (existing.ok) {
-      const body = existing.body as { value?: unknown } | null;
-      const value = body?.value as { createdAt?: unknown } | null;
-      if (!value || typeof value.createdAt !== 'string' || Number.isNaN(Date.parse(value.createdAt))) {
-        throw new PublicationError('bluesky_api_transient', true);
-      }
-      return { ...reference(existing.body), createdAt: new Date(value.createdAt).toISOString() };
-    }
-    if (isTransientXrpcStatus(existing.status)) {
-      throw new PublicationError('bluesky_api_transient', true);
-    }
-    if (existing.status === 404) throw new PublicationError('publication_state_conflict');
-    throw new PublicationError('bluesky_post_rejected');
+    log?.('remote_record_reconciliation');
+    const existing = await readPost(auth, rkey, canonicalUrl);
+    if (existing) return existing;
+    throw new PublicationError('publication_state_conflict');
   }
   throw new PublicationError('bluesky_post_rejected');
 }
 
-async function fail(db: D1Database, publication: Publication, error: PublicationError): Promise<void> {
-  if (publication.publication_reason === 'auto_approved' && error.code === 'thumbnail_missing') {
-    await db.prepare(`UPDATE media_bluesky_publications
-      SET status = 'blocked', last_error_code = 'thumbnail_pending', next_attempt_at = NULL,
-        updated_at = ? WHERE id = ? AND status = 'posting'`)
-      .bind(new Date().toISOString(), publication.id).run();
-    return;
+async function recoverExpiredPublications(db: D1Database, now: number): Promise<void> {
+  const result = await db.prepare(`UPDATE media_bluesky_publications SET
+    status = CASE WHEN last_error_code = ? THEN 'blocked'
+      WHEN attempt_count >= ? AND remote_request_started_at IS NULL THEN 'failed'
+      ELSE 'queued' END,
+    last_error_code = CASE WHEN last_error_code = ? THEN ?
+      WHEN attempt_count >= ? AND remote_request_started_at IS NOT NULL THEN ?
+      WHEN attempt_count >= ? THEN 'bluesky_abandoned_attempts_exhausted'
+      ELSE 'bluesky_claim_abandoned' END,
+    next_attempt_at = NULL, updated_at = ?
+    WHERE status = 'posting' AND (last_attempted_at IS NULL OR last_attempted_at <= ?)
+    RETURNING id, status, attempt_count, last_error_code`).bind(RECONCILING, MAX_ATTEMPTS,
+    RECONCILING, BLUESKY_RECONCILIATION_REQUIRED, MAX_ATTEMPTS, RECONCILIATION_PENDING, MAX_ATTEMPTS,
+    new Date(now).toISOString(), new Date(now - BLUESKY_POSTING_STALE_MS).toISOString())
+    .all<{ id: number; status: string; attempt_count: number; last_error_code: string }>();
+  for (const row of result.results) {
+    console.info(JSON.stringify({ event: 'bluesky_publication', stage: 'claim_recovered',
+      publication_id: row.id, status: row.status, attempt_count: row.attempt_count,
+      error_code: row.last_error_code }));
   }
-  const retry = error.transient && publication.attempt_count + 1 < MAX_ATTEMPTS;
-  const delaySeconds = Math.min(900, 30 * 2 ** publication.attempt_count);
-  const nextAttemptAt = retry ? new Date(Date.now() + delaySeconds * 1000).toISOString() : null;
-  await db.prepare(`UPDATE media_bluesky_publications SET status = ?, attempt_count = attempt_count + 1,
-    last_error_code = ?, next_attempt_at = ?, updated_at = ? WHERE id = ? AND status = 'posting'`)
-    .bind(retry ? 'queued' : error.transient ? 'failed' : 'blocked', error.code,
-      nextAttemptAt, new Date().toISOString(), publication.id).run();
+}
+
+async function fail(db: D1Database, publication: Publication, claim: {
+  attemptedAt: string; attemptCount: number; reconcileOnly: boolean; remotePossible: boolean;
+}, error: PublicationError, stage: PublicationStage): Promise<void> {
+  const { attemptedAt, attemptCount, reconcileOnly, remotePossible } = claim;
+  const requiresReconciliation = error.code === RECORD_UNVERIFIED || (remotePossible && reconcileOnly);
+  const waiting = !remotePossible && publication.publication_reason === 'auto_approved' &&
+    error.code === 'thumbnail_missing';
+  const retry = !reconcileOnly && error.transient && attemptCount < MAX_ATTEMPTS;
+  const finalReadPending = !requiresReconciliation && remotePossible && !retry;
+  let status = error.transient || error.code === 'bluesky_attempts_exhausted' ? 'failed' : 'blocked';
+  let code = error.code;
+  if (requiresReconciliation) {
+    status = 'blocked';
+    code = BLUESKY_RECONCILIATION_REQUIRED;
+  } else if (waiting) code = 'thumbnail_pending';
+  else if (finalReadPending) code = RECONCILIATION_PENDING;
+  if (retry || finalReadPending) status = 'queued';
+  const now = Date.now();
+  const nextAttemptAt = retry
+    ? new Date(now + 30_000 * 2 ** (attemptCount - 1)).toISOString() : null;
+  stage('database_finalizing', { status, error_code: code });
+  const update = await db.prepare(`UPDATE media_bluesky_publications
+    SET status = ?, attempt_count = attempt_count - ?, last_error_code = ?,
+      next_attempt_at = ?, updated_at = ? WHERE ${CLAIM_OWNER}`)
+    .bind(status, Number(waiting), code, nextAttemptAt, new Date(now).toISOString(),
+      publication.id, attemptedAt, attemptCount).run();
+  stage('database_finalized', { status: update.meta.changes ? status : 'claim_lost',
+    error_code: code, cause_code: error.code,
+    ...(update.meta.changes ? { stored_attempt_count: attemptCount - Number(waiting) } : {}) });
 }
 
 export async function reconcileBlueskyQueue(env: MediaDiscoveryEnv): Promise<void> {
@@ -384,10 +456,33 @@ export async function scheduleNextBacklogWake(env: MediaDiscoveryEnv,
 
 export async function consumeBluesky(message: Message<unknown>, env: MediaDiscoveryEnv): Promise<void> {
   if (!isBlueskyWakeup(message.body)) { message.ack(); return; }
-  // Legacy or duplicate wake-ups are acknowledged without generating more.
-  // A pending scheduling row is the only authority to process a publication.
-  const wakeGeneration = await claimBlueskyWake(env.MEDIA_DB);
-  if (wakeGeneration === null) { message.ack(); return; }
+  // The scheduling slot is the authority even for a redelivered wake. Keep a
+  // wake alive until an interrupted processing lease can be recovered.
+  const wake = await claimBlueskyWake(env.MEDIA_DB);
+  if (!wake) { message.ack(); return; }
+  const wakeGeneration = wake.generation;
+  if ('retryAt' in wake) {
+    const delaySeconds = Math.max(1, Math.ceil((Date.parse(wake.retryAt) - Date.now()) / 1000));
+    if (message.attempts >= BLUESKY_WAKE_MAX_DELIVERIES) {
+      try {
+        if (await renewBlueskyWake(env.MEDIA_DB, env.MEDIA_BLUESKY_QUEUE, wake, delaySeconds)) {
+          console.warn(JSON.stringify({ event: 'bluesky_wakeup_renewed',
+            generation: wakeGeneration, delay_seconds: delaySeconds }));
+        }
+      } catch {
+        console.error(JSON.stringify({ event: 'bluesky_wakeup_failed',
+          generation: wakeGeneration, stage: 'renewal' }));
+      }
+      message.ack();
+      return;
+    }
+    console.info(JSON.stringify({ event: 'bluesky_wakeup_deferred',
+      generation: wakeGeneration, delay_seconds: delaySeconds }));
+    message.retry({ delaySeconds });
+    return;
+  }
+  if (wake.recovered) console.warn(JSON.stringify({ event: 'bluesky_wakeup_recovered',
+    generation: wakeGeneration }));
   const settings = await env.MEDIA_DB.prepare('SELECT * FROM media_bluesky_settings WHERE id = 1')
     .first<Settings>();
   if (!settings || settings.activation_event_id === null || !settings.publishing_enabled) {
@@ -399,7 +494,8 @@ export async function consumeBluesky(message: Message<unknown>, env: MediaDiscov
     // A Queue outage after the publication commits must not retry the remote
     // post with a new key. The scheduler safely recovers later from D1.
     try { await scheduleNextBacklogWake(env, wakeSettings); }
-    catch { console.error(JSON.stringify({ event: 'bluesky_wakeup_failed' })); }
+    catch { console.error(JSON.stringify({ event: 'bluesky_wakeup_failed',
+      generation: wakeGeneration })); }
     message.ack();
   };
   const now = Date.now();
@@ -413,37 +509,53 @@ export async function consumeBluesky(message: Message<unknown>, env: MediaDiscov
   }
   // Recover claims older than ten minutes. Any claim still posting is a global
   // barrier: do not let later queued work bypass its remote reconciliation.
-  await env.MEDIA_DB.prepare(`UPDATE media_bluesky_publications SET status = 'queued',
-    last_error_code = 'publication_state_conflict', next_attempt_at = NULL, updated_at = ?
-    WHERE status = 'posting' AND (last_attempted_at IS NULL OR last_attempted_at <= ?)`)
-    .bind(new Date(now).toISOString(),
-      new Date(now - STALE_CLAIM_MS).toISOString()).run();
+  await recoverExpiredPublications(env.MEDIA_DB, now);
   const livePosting = await env.MEDIA_DB.prepare(`SELECT id FROM media_bluesky_publications
     WHERE status = 'posting' ORDER BY last_attempted_at, id LIMIT 1`).first();
   if (livePosting) {
     await settle(settings);
     return;
   }
-  const publication = await env.MEDIA_DB.prepare(`SELECT id, article_id, publication_key, status,
-    publication_reason, attempt_count, record_key, created_at FROM media_bluesky_publications
-    WHERE status = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-    ORDER BY id LIMIT 1`).bind(new Date(now).toISOString()).first<Publication>();
-  if (!publication) {
+  const publication = await env.MEDIA_DB.prepare(`SELECT id, article_id, publication_reason,
+    attempt_count, record_key, created_at, remote_request_started_at, last_error_code, next_attempt_at,
+    (${BLUESKY_UNCONFIRMED_DISPATCH_SQL}) AS unconfirmed_dispatch_at
+    FROM media_bluesky_publications
+    WHERE status = 'queued' AND (remote_request_started_at IS NOT NULL
+      OR next_attempt_at IS NULL OR next_attempt_at <= ?)
+    ORDER BY CASE WHEN remote_request_started_at IS NOT NULL THEN 0 ELSE 1 END, id LIMIT 1`)
+    .bind(new Date(now).toISOString()).first<Publication>();
+  if (!publication || (publication.next_attempt_at && Date.parse(publication.next_attempt_at) > now) ||
+      (publication.unconfirmed_dispatch_at && Date.parse(publication.unconfirmed_dispatch_at) +
+        settings.cooldown_seconds * 1000 > now)) {
     await settle(settings);
     return;
   }
   const recordKey = publication.record_key ?? deterministicTid(publication.created_at, publication.id);
+  const reconcileOnly = publication.last_error_code === RECONCILIATION_PENDING ||
+    publication.attempt_count >= MAX_ATTEMPTS;
+  const claim = { attemptedAt: new Date(Date.now()).toISOString(),
+    attemptCount: publication.attempt_count + Number(!reconcileOnly), reconcileOnly,
+    remotePossible: publication.remote_request_started_at !== null };
+  // Debit before any remote work. A read-only claim uses its own durable marker
+  // so its expiry cannot start another final reconciliation pass.
   const claimed = await env.MEDIA_DB.prepare(`UPDATE media_bluesky_publications
-    SET status = 'posting', record_key = ?, next_attempt_at = NULL,
-      last_attempted_at = ?, updated_at = ?
-    WHERE id = ? AND status = 'queued'
+    SET status = 'posting', record_key = ?, attempt_count = ?, last_error_code = ?,
+      next_attempt_at = NULL, last_attempted_at = ?, updated_at = ?
+    WHERE id = ? AND status = 'queued' AND attempt_count = ?
+      AND EXISTS (SELECT 1 FROM media_bluesky_wakeup_schedule
+        WHERE id = 1 AND state = 'processing' AND generation = ? AND lease_expires_at > ?)
       AND NOT EXISTS (SELECT 1 FROM media_bluesky_publications WHERE status = 'posting')`)
-    .bind(recordKey, new Date(now).toISOString(),
-      new Date(now).toISOString(), publication.id).run();
+    .bind(recordKey, claim.attemptCount, reconcileOnly && claim.remotePossible ? RECONCILING : null, claim.attemptedAt,
+      claim.attemptedAt, publication.id, publication.attempt_count, wakeGeneration, claim.attemptedAt).run();
   if (!claimed.meta.changes) {
     await settle(settings);
     return;
   }
+  const stage: PublicationStage = (name, details) => console.info(JSON.stringify({
+    event: 'bluesky_publication', stage: name, publication_id: publication.id,
+    attempt_count: claim.attemptCount, ...details,
+  }));
+  stage('claim_acquired', { mode: reconcileOnly ? 'reconciliation_only' : 'publication' });
   let wakeSettings = settings;
   try {
     const article = await env.MEDIA_DB.prepare(`SELECT a.id, a.revision, a.canonical_url, a.original_url, a.title,
@@ -457,60 +569,102 @@ export async function consumeBluesky(message: Message<unknown>, env: MediaDiscov
       LEFT JOIN media_source_social_accounts social ON social.source_key = a.source_key
         AND social.platform = 'bluesky' AND social.mention_enabled = 1
       WHERE a.id = ?`).bind(publication.article_id).first<Article>();
-    if (!article) throw new PublicationError('publication_state_conflict');
-    const thumbnail = await loadThumbnail(env, article);
-    const cardText = await loadExternalCardText(env.MEDIA_DB, article);
-    const auth = await authenticate(env.UK_AQ_MEDIA_BLUESKY_APP_PSWD);
-    const blob = await uploadBlob(auth, thumbnail);
-    const rendered = renderBlueskyPost({ title: article.title,
-      publisher: article.publisher, template: settings.default_message_template,
-      publisherMention: article.social_handle && article.social_did
-        ? { handle: article.social_handle, did: article.social_did } : null });
-    const recordCreatedAt = new Date().toISOString();
-    // Image loading may take several remote requests. Recheck permission and
-    // identity immediately before the post; never use bytes whose policy was revoked.
-    const stillEligible = await env.MEDIA_DB.prepare(`SELECT a.id FROM media_articles a
-      JOIN media_bluesky_thumbnail_eligible_articles ready ON ready.article_id = a.id
-      WHERE a.id = ? AND a.og_image_url = ? AND a.image_policy = ?`)
-      .bind(article.id, article.og_image_url, article.image_policy).first();
-    if (!stillEligible) throw new PublicationError('thumbnail_missing');
-    const result = await createOrReadPost(auth, recordKey, {
-      $type: 'app.bsky.feed.post', text: rendered.text, facets: rendered.facets,
-      langs: ['en-GB'], createdAt: recordCreatedAt,
-      embed: { $type: 'app.bsky.embed.external', external: {
-        uri: article.canonical_url, title: cardText.title,
-        description: cardText.description, thumb: blob,
-      } },
-    });
+    if (!article?.canonical_url) {
+      throw new PublicationError(claim.remotePossible ? RECORD_UNVERIFIED : 'publication_state_conflict');
+    }
+    const canonicalUrl = article.canonical_url;
+    let auth: Awaited<ReturnType<typeof authenticate>> | undefined;
+    let result: BlueskyPost | null = null;
+    if (claim.remotePossible) {
+      stage('authenticating');
+      auth = await authenticate(env.UK_AQ_MEDIA_BLUESKY_APP_PSWD);
+      stage('remote_record_reconciliation');
+      result = await readPost(auth, recordKey, canonicalUrl);
+      stage('remote_record_reconciled', { record_found: Number(result !== null) });
+    }
+    if (reconcileOnly && !result) {
+      throw new PublicationError(claim.remotePossible ? 'bluesky_record_not_found' : 'bluesky_attempts_exhausted');
+    }
+    if (!result) {
+      stage('post_text_rendering');
+      const rendered = renderBlueskyPost({ title: article.title,
+        publisher: article.publisher, template: settings.default_message_template,
+        publisherMention: article.social_handle && article.social_did
+          ? { handle: article.social_handle, did: article.social_did } : null });
+      const thumbnail = await loadThumbnail(env, article, stage);
+      const cardText = await loadExternalCardText(env.MEDIA_DB, article, stage);
+      if (!auth) {
+        stage('authenticating');
+        auth = await authenticate(env.UK_AQ_MEDIA_BLUESKY_APP_PSWD);
+      }
+      stage('blob_uploading');
+      const blob = await uploadBlob(auth, thumbnail);
+      // Record dispatch intent only while the claim, settings and thumbnail permission still hold.
+      stage('remote_record_fencing');
+      const dispatchAt = Date.now();
+      const recordCreatedAt = new Date(dispatchAt).toISOString();
+      const started = await env.MEDIA_DB.prepare(`UPDATE media_bluesky_publications
+        SET remote_request_started_at = ? WHERE ${CLAIM_OWNER}
+          AND EXISTS (SELECT 1 FROM media_bluesky_wakeup_schedule
+            WHERE id = 1 AND state = 'processing' AND generation = ? AND lease_expires_at > ?)
+          AND EXISTS (SELECT 1 FROM media_bluesky_settings
+            WHERE id = 1 AND publishing_enabled = 1 AND activation_event_id IS NOT NULL)
+          AND EXISTS (SELECT 1 FROM media_articles a
+            JOIN media_bluesky_thumbnail_eligible_articles ready ON ready.article_id = a.id
+            WHERE a.id = ? AND a.canonical_url = ? AND a.og_image_url = ? AND a.image_policy = ?)`)
+        .bind(recordCreatedAt, publication.id, claim.attemptedAt, claim.attemptCount,
+          wakeGeneration, new Date(dispatchAt + XRPC_TIMEOUT_MS).toISOString(),
+          article.id, canonicalUrl, article.og_image_url, article.image_policy).run();
+      if (!started.meta.changes) {
+        const stillEligible = await env.MEDIA_DB.prepare(`SELECT a.id FROM media_articles a
+          JOIN media_bluesky_thumbnail_eligible_articles ready ON ready.article_id = a.id
+          WHERE a.id = ? AND a.og_image_url = ? AND a.image_policy = ?`)
+          .bind(article.id, article.og_image_url, article.image_policy).first();
+        if (!stillEligible) throw new PublicationError('thumbnail_missing');
+        throw new PublicationError('bluesky_claim_lost', true);
+      }
+      claim.remotePossible = true;
+      stage('remote_record_creating');
+      result = await createOrReadPost(auth, recordKey, {
+        $type: 'app.bsky.feed.post', text: rendered.text, facets: rendered.facets,
+        langs: ['en-GB'], createdAt: recordCreatedAt,
+        embed: { $type: 'app.bsky.embed.external', external: {
+          uri: canonicalUrl, title: cardText.title,
+          description: cardText.description, thumb: blob,
+        } },
+      }, canonicalUrl, stage);
+    }
     const postedAt = result.createdAt;
     const reconciledAt = new Date().toISOString();
+    stage('database_finalizing', { status: 'posted' });
     const [publicationUpdate] = await env.MEDIA_DB.batch([
       env.MEDIA_DB.prepare(`UPDATE media_bluesky_publications SET status = 'posted',
-        attempt_count = attempt_count + 1, post_uri = ?, post_cid = ?, last_error_code = NULL,
+        post_uri = ?, post_cid = ?, last_error_code = NULL,
         next_attempt_at = NULL, posted_at = ?, updated_at = ?
-        WHERE id = ? AND status = 'posting'`)
-        .bind(result.uri, result.cid, postedAt, reconciledAt, publication.id),
+        WHERE ${CLAIM_OWNER} AND EXISTS (SELECT 1 FROM media_articles WHERE id = ? AND canonical_url = ?)`)
+        .bind(result.uri, result.cid, postedAt, reconciledAt,
+          publication.id, claim.attemptedAt, claim.attemptCount, article.id, canonicalUrl),
       env.MEDIA_DB.prepare(`UPDATE media_bluesky_settings SET last_successful_post_at = CASE
           WHEN last_successful_post_at IS NULL OR last_successful_post_at < ? THEN ?
           ELSE last_successful_post_at END,
         updated_at = ? WHERE id = 1 AND EXISTS (
           SELECT 1 FROM media_bluesky_publications
-          WHERE id = ? AND status = 'posted' AND posted_at = ?
-        )`).bind(postedAt, postedAt, reconciledAt, publication.id, postedAt),
+          WHERE id = ? AND status = 'posted' AND posted_at = ? AND updated_at = ?
+            AND last_attempted_at = ? AND attempt_count = ?
+        )`).bind(postedAt, postedAt, reconciledAt, publication.id, postedAt, reconciledAt,
+          claim.attemptedAt, claim.attemptCount),
     ]);
     if (!publicationUpdate?.meta.changes) throw new PublicationError('publication_state_conflict');
     const priorSuccessful = settings.last_successful_post_at
       && Date.parse(settings.last_successful_post_at) > Date.parse(postedAt)
       ? settings.last_successful_post_at : postedAt;
     wakeSettings = { ...settings, last_successful_post_at: priorSuccessful };
+    stage('database_finalized', { status: 'posted' });
   } catch (caught) {
     const error = caught instanceof PublicationError ? caught
-      : new PublicationError(caught instanceof Error && /^(post_text_too_long|message_template_)/.test(caught.message)
-        ? 'post_text_too_long' : 'bluesky_api_transient', true);
-    await fail(env.MEDIA_DB, publication, error);
-    const waiting = publication.publication_reason === 'auto_approved' && error.code === 'thumbnail_missing';
-    console.error(JSON.stringify({ event: waiting ? 'bluesky_thumbnail_pending' : 'bluesky_publication_failed',
-      publication_id: publication.id, error_code: waiting ? 'thumbnail_pending' : error.code }));
+      : caught instanceof Error && /^(post_text_too_long|message_template_)/.test(caught.message)
+        ? new PublicationError('post_text_too_long') : new PublicationError('bluesky_api_transient', true);
+    await fail(env.MEDIA_DB, publication, claim, error, stage);
   }
   await settle(wakeSettings);
 }

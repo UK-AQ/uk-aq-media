@@ -1,7 +1,8 @@
 import { wakeNewsEmailOutbox, ArticleStatus, bearerMatches, boundedLimit, HttpError, httpFailure, json, reconcileHomepageLatestSix, z,
   BLUESKY_PLACEHOLDERS, BLUESKY_POST_BYTES, BLUESKY_POST_GRAPHEMES,
   BLUESKY_TEMPLATE_LITERAL_GRAPHEMES, validateBlueskyTemplate,
-  BLUESKY_IN_PROGRESS_SQL, reconcileBlueskyPublications,
+  BLUESKY_IN_PROGRESS_SQL, BLUESKY_MANUAL_PUBLISH_HOLD_SQL, BLUESKY_RECONCILIATION_REQUIRED_SQL,
+  reconcileBlueskyPublications,
   FACEBOOK_PLACEHOLDERS, FACEBOOK_TEMPLATE_MAX_LENGTH,
   validateFacebookTemplate, requireThreadsEligibility, threadsEligibility,
   loadSource, publisherAdmissionSql, reconcileHomepageLatestSixStatement, requirePublisherDomainAllowed,
@@ -24,7 +25,8 @@ import { handleThreadsAdmin, wakeThreads } from './threads';
 import { handleSyndicationAdmin } from './syndication';
 import { readMediaHealth } from './health';
 import { handleResearchTopicsAdmin } from './research-topics';
-import { directPublishState, facebookEligibility, requireFacebookEligibility } from './direct-publish-eligibility';
+import { directPublishState, facebookEligibility, publicationHoldReason,
+  requireFacebookEligibility } from './direct-publish-eligibility';
 
 type Action = 'approve' | 'reject' | 'hide' | 'unhide';
 const transitions: Record<Action, { from: Status[]; to: Status; event: string }> = {
@@ -874,14 +876,26 @@ async function statusMutationResponse(env: MediaAdminEnv, id: number, receipt: N
 }
 
 type BulkRequestRow = { article_ids_json: string; post_to_bluesky: number; post_to_facebook: number; post_to_threads: number };
+type BlueskyPublicationHoldRow = { bluesky_has_in_progress: number; bluesky_requires_reconciliation: number };
 type BulkTargetRow = { id: number; status: Status; og_image_url: string | null;
   image_policy: string; source_image_policy: string; title: string; publisher: string;
-  canonical_url: string; bluesky_has_in_progress: number };
+  canonical_url: string } & BlueskyPublicationHoldRow;
 type DirectTargetRow = BulkTargetRow & {
-  bluesky_has_in_progress: number; bluesky_post_count: number;
+  bluesky_post_count: number;
   facebook_has_in_progress: number; facebook_has_unknown_remote_state: number;
   facebook_post_count: number;
 };
+const blueskyPublicationHoldColumns = `
+  EXISTS (SELECT 1 FROM media_bluesky_publications p WHERE p.article_id = a.id
+    AND ${BLUESKY_IN_PROGRESS_SQL}) AS bluesky_has_in_progress,
+  EXISTS (SELECT 1 FROM media_bluesky_publications p WHERE p.article_id = a.id
+    AND ${BLUESKY_RECONCILIATION_REQUIRED_SQL}) AS bluesky_requires_reconciliation`;
+
+function blueskyPublicationHold(row: BlueskyPublicationHoldRow) {
+  return { hasInProgress: Boolean(row.bluesky_has_in_progress),
+    hasUnknownRemoteState: Boolean(row.bluesky_requires_reconciliation) };
+}
+
 function blueskyImageEligible(row: Pick<BulkTargetRow, 'og_image_url' | 'image_policy' |
   'source_image_policy'>): boolean {
   return Boolean(row.og_image_url) && (
@@ -920,8 +934,7 @@ async function bulkApprove(request: Request, env: MediaAdminEnv): Promise<Respon
     const placeholders = ids.map(() => '?').join(', ');
     const { results } = await env.MEDIA_DB.prepare(`SELECT a.id, a.status, a.og_image_url,
       a.image_policy, s.image_policy AS source_image_policy, a.title, a.publisher, a.canonical_url,
-      EXISTS (SELECT 1 FROM media_bluesky_publications p WHERE p.article_id = a.id
-        AND ${BLUESKY_IN_PROGRESS_SQL}) AS bluesky_has_in_progress
+      ${blueskyPublicationHoldColumns}
       FROM media_articles a JOIN media_sources s ON s.source_key = a.source_key
       WHERE a.id IN (${placeholders}) ORDER BY a.id`).bind(...ids).all<BulkTargetRow>();
     const byId = new Map(results.map(row => [row.id, row]));
@@ -931,9 +944,8 @@ async function bulkApprove(request: Request, env: MediaAdminEnv): Promise<Respon
       if (!['pending', 'rejected', 'hidden'].includes(row.status)) {
         return [{ article_id: id, error: 'invalid_state_transition' }];
       }
-      if (requestedBluesky && row.bluesky_has_in_progress) {
-        return [{ article_id: id, error: 'publication_in_progress' }];
-      }
+      const blueskyHold = requestedBluesky ? publicationHoldReason('bluesky', blueskyPublicationHold(row)) : null;
+      if (blueskyHold) return [{ article_id: id, error: blueskyHold }];
       if (requestedBluesky && !blueskyImageEligible(row)) {
         return [{ article_id: id, error: 'thumbnail_missing' }];
       }
@@ -1151,8 +1163,7 @@ async function directPublish(request: Request, env: MediaAdminEnv,
   const placeholders = ids.map(() => '?').join(', ');
   const { results } = await db.prepare(`SELECT a.id, a.status, a.og_image_url,
     a.image_policy, s.image_policy AS source_image_policy, a.title, a.publisher, a.canonical_url,
-    EXISTS (SELECT 1 FROM media_bluesky_publications p WHERE p.article_id = a.id
-      AND ${BLUESKY_IN_PROGRESS_SQL}) AS bluesky_has_in_progress,
+    ${blueskyPublicationHoldColumns},
     (SELECT count(*) FROM media_bluesky_publications p WHERE p.article_id = a.id
       AND p.status = 'posted') AS bluesky_post_count,
     EXISTS (SELECT 1 FROM media_facebook_publications p WHERE p.article_id = a.id
@@ -1176,8 +1187,7 @@ async function directPublish(request: Request, env: MediaAdminEnv,
     if (bluesky) {
       const eligibleImage = blueskyImageEligible(row);
       const state = directPublishState('bluesky', row.status, {
-        hasInProgress: Boolean(row.bluesky_has_in_progress), hasUnknownRemoteState: false,
-        postCount: row.bluesky_post_count,
+        ...blueskyPublicationHold(row), postCount: row.bluesky_post_count,
       }, eligibleImage ? null : 'thumbnail_missing');
       if (!state.direct_publish_available) failures.push({ article_id: id, platform: 'bluesky',
         error: state.direct_publish_unavailable_reason! });
@@ -1218,7 +1228,7 @@ async function directPublish(request: Request, env: MediaAdminEnv,
           AND s.image_policy = 'local_copy_permitted'))))`);
     guardBindings.push(...ids);
     guard.push(`NOT EXISTS (SELECT 1 FROM media_bluesky_publications p
-      WHERE p.article_id IN (${placeholders}) AND ${BLUESKY_IN_PROGRESS_SQL})`);
+      WHERE p.article_id IN (${placeholders}) AND ${BLUESKY_MANUAL_PUBLISH_HOLD_SQL})`);
     guardBindings.push(...ids);
   }
   if (facebook) {
@@ -1304,12 +1314,11 @@ async function mutate(request: Request, env: MediaAdminEnv, id: number, action: 
   if (replay) return statusMutationResponse(env, id, replay, true);
   const before = await db.prepare(`SELECT status, og_image_url, image_policy,
     title, publisher, canonical_url,
-    EXISTS (SELECT 1 FROM media_bluesky_publications p WHERE p.article_id = a.id
-      AND ${BLUESKY_IN_PROGRESS_SQL}) AS bluesky_has_in_progress,
+    ${blueskyPublicationHoldColumns},
     (SELECT image_policy FROM media_sources WHERE source_key = a.source_key) AS source_image_policy
     FROM media_articles a WHERE id = ?`).bind(id).first<{
       status: Status; og_image_url: string | null; image_policy: string; source_image_policy: string;
-      title: string; publisher: string; canonical_url: string; bluesky_has_in_progress: number }>();
+      title: string; publisher: string; canonical_url: string } & BlueskyPublicationHoldRow>();
   if (!before) {
     const racedReplay = await statusMutationReceipt(db, key, id, action,
       requestedBluesky, requestedFacebook, requestedThreads);
@@ -1328,11 +1337,12 @@ async function mutate(request: Request, env: MediaAdminEnv, id: number, action: 
     throw new HttpError(400, requestedBluesky
       ? 'post_to_bluesky_not_available' : requestedFacebook ? 'post_to_facebook_not_available' : 'post_to_threads_not_available');
   }
-  if (requestedBluesky && before.bluesky_has_in_progress) {
+  const blueskyHold = requestedBluesky ? publicationHoldReason('bluesky', blueskyPublicationHold(before)) : null;
+  if (blueskyHold) {
     const racedReplay = await statusMutationReceipt(db, key, id, action,
       requestedBluesky, requestedFacebook, requestedThreads);
     if (racedReplay) return statusMutationResponse(env, id, racedReplay, true);
-    throw new HttpError(409, 'publication_in_progress');
+    throw new HttpError(409, blueskyHold);
   }
   if (requestedBluesky && !blueskyImageEligible(before)) {
     const racedReplay = await statusMutationReceipt(db, key, id, action,

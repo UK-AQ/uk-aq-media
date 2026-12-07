@@ -6,7 +6,7 @@ import { BLUESKY_POST_BYTES, blueskyPublicationStatusLabel, graphemes,
   reconcileBlueskyPublications, releaseBlueskyThumbnailPending, renderBlueskyPost } from '@uk-aq-media/core';
 import mediaAdminWorker from '../apps/media-admin/src/index';
 import {
-  consumeBluesky, externalCardText, thumbnailFetchDiagnostic,
+  BLUESKY_WAKE_MAX_DELIVERIES, consumeBluesky, externalCardText, thumbnailFetchDiagnostic,
 } from '../apps/media-discovery/src/bluesky';
 
 type SqlValue = string | number | bigint | null | Uint8Array;
@@ -150,168 +150,26 @@ function applyMigrations(database: DatabaseSync, through = '9999'): void {
   }
 }
 
-type PublicationRow = {
+type PublicationFixture = {
   id: number;
-  article_id: number;
-  publication_key: string;
-  status: 'queued' | 'posting' | 'posted' | 'failed' | 'blocked';
+  status: 'queued' | 'posting';
   attempt_count: number;
-  record_key: string | null;
-  created_at: string;
-  last_attempted_at: string | null;
-  next_attempt_at: string | null;
-  last_error_code?: string | null;
+  last_attempted_at?: string;
+  remote_request_started_at?: string;
 };
 
 type Wake = { delaySeconds?: number };
 
-function message() {
+function message(attempts = 1) {
   const state = { acked: false, retry: null as { delaySeconds?: number } | null };
   return {
     state,
     value: {
       body: { type: 'bluesky_wakeup' },
+      attempts,
       ack() { state.acked = true; },
       retry(options?: { delaySeconds?: number }) { state.retry = options ?? {}; },
     } as unknown as Message<unknown>,
-  };
-}
-
-function environment(rows: PublicationRow[], now: () => number) {
-  const wakes: Wake[] = [];
-  const claimedIds: number[] = [];
-  // The fake D1 slot represents one existing queued wake-up.
-  let wakeState: 'idle' | 'scheduled' | 'processing' = 'scheduled';
-  let wakeDue = now() - 1;
-  let wakeLease = wakeDue + 600_000;
-  let wakeGeneration = 1;
-  const settings = {
-    publishing_enabled: 1,
-    activation_event_id: 1,
-    cooldown_seconds: 600,
-    default_message_template: 'From {publisher}',
-    last_successful_post_at: null,
-  };
-  const database = {
-    prepare(sql: string) {
-      const normal = sql.replace(/\s+/gu, ' ').trim();
-      let bindings: unknown[] = [];
-      const statement = {
-        bind(...values: unknown[]) { bindings = values; return statement; },
-        async first() {
-          if (normal.startsWith('UPDATE media_bluesky_wakeup_schedule') &&
-              normal.includes("SET state = 'processing'")) {
-            if (wakeState !== 'scheduled' || wakeDue > Date.parse(String(bindings[2]))) {
-              return null;
-            }
-            wakeState = 'processing';
-            wakeLease = Date.parse(String(bindings[0]));
-            return { generation: wakeGeneration };
-          }
-          if (normal.startsWith('UPDATE media_bluesky_wakeup_schedule') &&
-              normal.includes('SET generation = generation + 1')) {
-            const due = Date.parse(String(bindings[0]));
-            const instant = Date.parse(String(bindings[3]));
-            if (wakeState !== 'idle' && wakeLease > instant &&
-                !(wakeState === 'scheduled' && wakeDue > due)) return null;
-            wakeState = 'scheduled';
-            wakeDue = due;
-            wakeLease = Date.parse(String(bindings[1]));
-            wakeGeneration++;
-            return { generation: wakeGeneration };
-          }
-          if (normal.includes('FROM media_bluesky_settings')) return settings;
-          if (normal.startsWith('SELECT next_attempt_at FROM media_bluesky_publications')) {
-            const queued = rows.filter(row => row.status === 'queued').sort((left, right) => {
-              if (left.next_attempt_at === null && right.next_attempt_at !== null) return -1;
-              if (left.next_attempt_at !== null && right.next_attempt_at === null) return 1;
-              return String(left.next_attempt_at).localeCompare(String(right.next_attempt_at)) || left.id - right.id;
-            })[0];
-            return queued ? { next_attempt_at: queued.next_attempt_at } : null;
-          }
-          if (normal.startsWith('SELECT last_attempted_at FROM media_bluesky_publications')) {
-            const posting = rows.filter(row => row.status === 'posting').sort((left, right) => {
-              if (left.last_attempted_at === null && right.last_attempted_at !== null) return -1;
-              if (left.last_attempted_at !== null && right.last_attempted_at === null) return 1;
-              return String(left.last_attempted_at).localeCompare(String(right.last_attempted_at)) || left.id - right.id;
-            })[0];
-            return posting ? { last_attempted_at: posting.last_attempted_at } : null;
-          }
-          if (normal.startsWith('SELECT id FROM media_bluesky_publications') &&
-              normal.includes("WHERE status = 'posting'")) {
-            const posting = rows.filter(row => row.status === 'posting')
-              .sort((left, right) => String(left.last_attempted_at)
-                .localeCompare(String(right.last_attempted_at)) || left.id - right.id)[0];
-            return posting ? { id: posting.id } : null;
-          }
-          if (normal.startsWith('SELECT id, article_id, publication_key, status,')) {
-            const instant = new Date(now()).toISOString();
-            return rows.filter(row => row.status === 'queued' &&
-                (row.next_attempt_at === null || row.next_attempt_at <= instant))
-              .sort((left, right) => left.id - right.id)[0] ?? null;
-          }
-          if (normal.startsWith('SELECT a.canonical_url')) return null;
-          throw new Error(`unexpected first SQL: ${normal}`);
-        },
-        async run() {
-          let changes = 0;
-          if (normal.startsWith('UPDATE media_bluesky_wakeup_schedule') &&
-              normal.includes("SET state = 'idle'")) {
-            if (Number(bindings[1]) === wakeGeneration &&
-                wakeState === (normal.includes("state = 'processing'")
-                  ? 'processing' : 'scheduled')) {
-              wakeState = 'idle';
-              changes = 1;
-            }
-          } else if (normal.includes("SET status = 'queued'") && normal.includes("WHERE status = 'posting'")) {
-            const cutoff = String(bindings[1]);
-            for (const row of rows) {
-              if (row.status === 'posting' &&
-                  (row.last_attempted_at === null || row.last_attempted_at <= cutoff)) {
-                row.status = 'queued';
-                row.next_attempt_at = null;
-                row.last_error_code = 'publication_state_conflict';
-                changes++;
-              }
-            }
-          } else if (normal.includes("SET status = 'posting'")) {
-            const id = Number(bindings[3]);
-            const row = rows.find(candidate => candidate.id === id);
-            if (row?.status === 'queued' && !rows.some(candidate => candidate.status === 'posting')) {
-              row.status = 'posting';
-              row.record_key = String(bindings[0]);
-              row.last_attempted_at = String(bindings[1]);
-              row.next_attempt_at = null;
-              claimedIds.push(id);
-              changes = 1;
-            }
-          } else if (normal.includes('SET status = ?, attempt_count = attempt_count + 1')) {
-            const id = Number(bindings[4]);
-            const row = rows.find(candidate => candidate.id === id);
-            if (row?.status === 'posting') {
-              row.status = String(bindings[0]) as PublicationRow['status'];
-              row.attempt_count++;
-              row.last_error_code = String(bindings[1]);
-              row.next_attempt_at = bindings[2] === null ? null : String(bindings[2]);
-              changes = 1;
-            }
-          } else {
-            throw new Error(`unexpected run SQL: ${normal}`);
-          }
-          return { meta: { changes } };
-        },
-      };
-      return statement;
-    },
-    async batch() { throw new Error('unexpected success batch'); },
-  } as unknown as D1Database;
-  const queue = {
-    async send(_body: unknown, options?: Wake) { wakes.push(options ?? {}); },
-  } as unknown as Queue;
-  return {
-    env: { MEDIA_DB: database, MEDIA_BLUESKY_QUEUE: queue } as MediaDiscoveryEnv,
-    wakes,
-    claimedIds,
   };
 }
 
@@ -786,6 +644,49 @@ async function checkDirectPublishContract(): Promise<void> {
   assert.equal(scalar(sqlite, `SELECT count(*) AS value FROM media_admin_publish_requests
     WHERE request_key = ?`, 'direct-older-bluesky-310'), 0);
 
+  sqlite.prepare(`UPDATE media_bluesky_publications SET status = 'blocked',
+    last_error_code = 'bluesky_reconciliation_required', attempt_count = 5, last_attempted_at = ?
+    WHERE publication_key = 'older-bluesky-posting-310'`).run(now);
+  const heldDetail = await invokeStatus(env, new Request('https://media.example/admin/articles/310', {
+    headers: { Authorization: `Bearer ${FIXTURE_ADMIN_TOKEN}` },
+  }));
+  const held = heldDetail.body.bluesky as {
+    direct_publish_available: boolean; direct_publish_unavailable_reason: string;
+    reconciliation_required_count: number;
+    publications: { status_label: string; attempt_count: number; last_attempted_at: string }[];
+  };
+  assert.equal(held.direct_publish_available, false);
+  assert.equal(held.direct_publish_unavailable_reason, 'reconciliation_required');
+  assert.equal(held.reconciliation_required_count, 1);
+  assert.equal(held.publications[1]?.status_label, 'Reconciliation required');
+  assert.equal(held.publications[1]?.attempt_count, 5);
+  assert.equal(held.publications[1]?.last_attempted_at, now);
+  assert.equal((await invokeStatus(env, directRequest([310], 'direct-reconcile-bluesky-310',
+    true, false))).body.error, 'reconciliation_required');
+  const heldBulk = await invokeStatus(env, directRequest([310, 311], 'bulk-reconcile-bluesky-310',
+    true, false, true));
+  assert.equal(heldBulk.status, 409);
+  assert.deepEqual(heldBulk.body.failures, [{ article_id: 310, platform: 'bluesky',
+    error: 'reconciliation_required' }]);
+
+  sqlite.prepare(`INSERT INTO media_bluesky_publications
+    (article_id, publication_key, publication_reason, status, last_error_code, created_at, updated_at)
+    VALUES (303, 'approval-held-bluesky-303', 'pending_approved', 'blocked',
+      'bluesky_reconciliation_required', ?, ?)`).run(now, now);
+  const heldApproval = await invokeStatus(env, new Request('https://media.example/admin/articles/303', {
+    headers: { Authorization: `Bearer ${FIXTURE_ADMIN_TOKEN}` },
+  }));
+  const heldManualPost = heldApproval.body.bluesky as {
+    manual_post_available: boolean; manual_post_unavailable_reason: string;
+  };
+  assert.equal(heldManualPost.manual_post_available, false);
+  assert.equal(heldManualPost.manual_post_unavailable_reason, 'reconciliation_required');
+  assert.equal((await invokeStatus(env, statusRequest(303, 'approve', 'approval-reconcile-bluesky-303',
+    true))).body.error, 'reconciliation_required');
+  assert.deepEqual((await invokeStatus(env, bulkRequest([303], 'bulk-approve-held-bluesky-303', true)))
+    .body.failures, [{ article_id: 303, error: 'reconciliation_required' }]);
+  assert.equal((await invokeStatus(env, statusRequest(303, 'approve', 'approval-only-bluesky-303'))).status, 200);
+
   for (const table of ['media_bluesky_publications', 'media_facebook_publications']) {
     sqlite.prepare(`INSERT INTO ${table}
       (article_id, publication_key, publication_reason, status, created_at, updated_at)
@@ -1050,6 +951,7 @@ async function checkThumbnailWaitingCorrection(): Promise<void> {
   sqlite.exec(readFileSync('migrations/0070_publisher_admission_deferrals.sql', 'utf8'));
   // Runtime homepage reconciliation also uses the additive syndication schema.
   sqlite.exec(readFileSync('migrations/0059_cross_publisher_syndication_review.sql', 'utf8'));
+  sqlite.exec(readFileSync('migrations/0074_bluesky_claim_recovery.sql', 'utf8'));
 
   insertStatusFixture(sqlite, 603, 'approved', false, 'trusted_source_auto');
   insertStatusFixture(sqlite, 604, 'approved', true, 'trusted_source_auto');
@@ -1145,11 +1047,28 @@ async function checkThumbnailWaitingCorrection(): Promise<void> {
   await reconcileBlueskyPublications(db, env.MEDIA_BLUESKY_QUEUE);
   assert.equal(publication(603).status, 'queued');
 
-  // Process only the oldest row with lost image identity: no network/post call.
+  // An early Queue redelivery keeps the interrupted lease's wake alive, with
+  // no duplicate send. At expiry the same wake can claim and process work.
+  const queuedWakes = wakes.length;
+  const wakeGeneration = scalar(sqlite, 'SELECT generation AS value FROM media_bluesky_wakeup_schedule');
+  sqlite.prepare(`UPDATE media_bluesky_wakeup_schedule SET state = 'processing', lease_expires_at = ?`)
+    .run(new Date(Date.now() + 10 * 60_000).toISOString());
+  const earlyWake = message();
+  await consumeBluesky(earlyWake.value, { ...env } as unknown as MediaDiscoveryEnv);
+  assert.equal(earlyWake.state.acked, false);
+  assert.ok((earlyWake.state.retry?.delaySeconds ?? 0) > 0);
+  assert.equal(wakes.length, queuedWakes);
+  sqlite.prepare('UPDATE media_bluesky_wakeup_schedule SET lease_expires_at = ?')
+    .run(new Date(Date.now() - 1000).toISOString());
+
+  // The recovered wake processes only the oldest row; lost image identity
+  // keeps this structural check inside the Worker without a provider call.
   sqlite.exec(`UPDATE media_articles SET og_image_url = NULL WHERE id = 602`);
   const wake = message();
   await consumeBluesky(wake.value, { ...env } as unknown as MediaDiscoveryEnv);
   assert.equal(wake.state.acked, true);
+  assert.equal(scalar(sqlite, 'SELECT generation AS value FROM media_bluesky_wakeup_schedule'),
+    wakeGeneration + 2, 'recovery fences the old generation and schedules the remaining backlog');
   assert.equal(publication(602).last_error_code, 'thumbnail_pending');
   assert.equal(publication(602).status, 'blocked');
   assert.equal(publication(602).next_attempt_at, null);
@@ -1192,6 +1111,55 @@ async function checkThumbnailWaitingCorrection(): Promise<void> {
     WHERE article_id IN (607, 608, 609)`), 3);
   assert.deepEqual(sqlite.prepare('PRAGMA foreign_key_check').all(), []);
   sqlite.close();
+}
+
+function publicationBacklog(...rows: PublicationFixture[]) {
+  const { sqlite, env } = statusRaceDatabase();
+  sqlite.exec('UPDATE media_bluesky_settings SET activation_event_id = 0, publishing_enabled = 1');
+  const now = Date.now();
+  const at = new Date(now).toISOString();
+  sqlite.prepare(`UPDATE media_bluesky_wakeup_schedule SET generation = 1,
+    state = 'scheduled', due_at = ?, lease_expires_at = ? WHERE id = 1`)
+    .run(at, new Date(now + 10 * 60_000).toISOString());
+  const insert = sqlite.prepare(`INSERT INTO media_bluesky_publications
+    (id, article_id, publication_key, publication_reason, status, attempt_count,
+     record_key, created_at, last_attempted_at, remote_request_started_at, updated_at)
+    VALUES (?, ?, ?, 'pending_approved', ?, ?, ?, ?, ?, ?, ?)`);
+  for (const row of rows) {
+    insertStatusFixture(sqlite, row.id, 'approved', false);
+    insert.run(row.id, row.id, `publication-${row.id}`, row.status, row.attempt_count,
+      row.status === 'posting' ? '3m3b2aaaaaaaa' : null, row.last_attempted_at ?? at,
+      row.last_attempted_at ?? null, row.remote_request_started_at ?? null, at);
+  }
+  const wakes: Wake[] = [];
+  const queue = { async send(_body: unknown, options?: Wake) { wakes.push(options ?? {}); } };
+  const discovery = { ...env, MEDIA_BLUESKY_QUEUE: queue,
+    UK_AQ_MEDIA_BLUESKY_APP_PSWD: 'fixture-password' } as unknown as MediaDiscoveryEnv;
+  const publication = (id: number) => sqlite.prepare(`SELECT status, attempt_count, record_key,
+    last_error_code, post_uri, post_cid, posted_at, remote_request_started_at
+    FROM media_bluesky_publications WHERE id = ?`).get(id)!;
+  return { sqlite, discovery, wakes, publication };
+}
+
+async function checkExactPostRead(env: MediaDiscoveryEnv,
+  response = Response.json({ error: 'RecordNotFound' }, { status: 400 })): Promise<void> {
+  const calls: string[] = [];
+  const networkGuard = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    calls.push(`${init?.method ?? 'GET'} ${url.pathname}`);
+    if (url.pathname === '/xrpc/com.atproto.server.createSession') {
+      return Response.json({ accessJwt: 'fixture-jwt', did: 'did:plc:fixture', handle: 'ukaq.co.uk' });
+    }
+    assert.equal(url.searchParams.get('rkey'), '3m3b2aaaaaaaa');
+    return response;
+  };
+  try {
+    await consumeBluesky(message().value, env);
+  } finally {
+    globalThis.fetch = networkGuard;
+  }
+  assert.deepEqual(calls, ['POST /xrpc/com.atproto.server.createSession', 'GET /xrpc/com.atproto.repo.getRecord']);
 }
 
 const originalNow = Date.now;
@@ -1259,45 +1227,179 @@ try {
     { code: 'thumbnail_http_503', transient: true });
   assert.equal(thumbnailFetchDiagnostic(null, null), null);
 
-  const rows: PublicationRow[] = [
-    { id: 1, article_id: 1, publication_key: 'a', status: 'posting', attempt_count: 0,
-      record_key: '3m3b2aaaaaaaa', created_at: '2026-09-16T11:55:00.000Z',
-      last_attempted_at: '2026-09-16T11:55:00.000Z', next_attempt_at: null },
-    { id: 2, article_id: 2, publication_key: 'b', status: 'queued', attempt_count: 0,
-      record_key: null, created_at: '2026-09-16T11:56:00.000Z',
-      last_attempted_at: null, next_attempt_at: null },
-  ];
-  const first = environment(rows, () => currentNow);
+  const queued: PublicationFixture = { id: 2, status: 'queued', attempt_count: 0 };
+  const first = publicationBacklog({ id: 1, status: 'posting', attempt_count: 1,
+    last_attempted_at: new Date(currentNow - 5 * 60_000).toISOString() }, queued);
   const liveMessage = message();
-  await consumeBluesky(liveMessage.value, first.env);
-  assert.equal(rows[0]?.status, 'posting', 'a five-minute claim must not recover early');
-  assert.deepEqual(first.claimedIds, [], 'a live posting claim must block every queued claim');
-  assert.equal(rows[1]?.status, 'queued', 'later queued work must remain untouched');
+  await consumeBluesky(liveMessage.value, first.discovery);
+  assert.equal(first.publication(1).status, 'posting', 'a five-minute claim must not recover early');
+  assert.equal(first.publication(2).attempt_count, 0, 'a live claim must block later queued work');
   assert.equal(first.wakes.length, 1);
-  assert.ok((first.wakes[0]?.delaySeconds ?? 0) >= 299 &&
-    (first.wakes[0]?.delaySeconds ?? 0) <= 300,
-  'the barrier wake must target the live claim stale threshold');
+  assert.equal(first.wakes[0]?.delaySeconds, 300, 'the wake must target the stale claim threshold');
   assert.equal(liveMessage.state.acked, true);
   assert.equal(liveMessage.state.retry, null);
   assert.equal(networkCalls, 0, 'the live-claim barrier must prevent remote processing');
 
-  currentNow += 6 * 60 * 1000;
+  currentNow += 6 * 60_000;
   const staleMessage = message();
-  await consumeBluesky(staleMessage.value, first.env);
-  assert.deepEqual(first.claimedIds, [1], 'the recovered oldest row must be selected before B');
-  assert.equal(rows[1]?.status, 'queued', 'B must stay queued while recovered A is handled');
+  await consumeBluesky(staleMessage.value, first.discovery);
+  assert.equal(first.publication(1).attempt_count, 2, 'the oldest row retains the abandoned attempt');
+  assert.equal(first.publication(1).record_key, '3m3b2aaaaaaaa');
+  assert.equal(first.publication(2).status, 'queued', 'later work stays queued during recovery');
   assert.equal(staleMessage.state.acked, true);
+  first.sqlite.close();
 
-  const onlyB: PublicationRow[] = [
-    { id: 2, article_id: 2, publication_key: 'b', status: 'queued', attempt_count: 0,
-      record_key: null, created_at: '2026-09-16T11:56:00.000Z',
-      last_attempted_at: null, next_attempt_at: null },
-  ];
-  const third = environment(onlyB, () => currentNow);
-  const queuedMessage = message();
-  await consumeBluesky(queuedMessage.value, third.env);
-  assert.deepEqual(third.claimedIds, [2], 'eligible B must proceed when no posting barrier exists');
-  assert.equal(queuedMessage.state.acked, true);
+  const expiredAt = new Date(currentNow - 11 * 60_000).toISOString();
+  const exhausted = { id: 1, status: 'posting', attempt_count: 5,
+    last_attempted_at: expiredAt } satisfies PublicationFixture;
+  const spent = publicationBacklog(exhausted, queued);
+  await consumeBluesky(message().value, spent.discovery);
+  assert.equal(spent.publication(1).status, 'failed');
+  assert.equal(spent.publication(1).last_error_code, 'bluesky_abandoned_attempts_exhausted');
+  assert.equal(spent.publication(1).attempt_count, 5);
+  assert.equal(spent.publication(2).attempt_count, 1, 'subsequent work proceeds past the exhausted claim');
+  assert.equal(networkCalls, 0, 'known pre-dispatch exhaustion must not call the provider');
+  spent.sqlite.close();
+
+  const ambiguous = { ...exhausted, remote_request_started_at: expiredAt };
+  const accepted = publicationBacklog(ambiguous, queued);
+  const acceptedPost = {
+    uri: 'at://did:plc:fixture/app.bsky.feed.post/3m3b2aaaaaaaa',
+    cid: 'fixture-cid',
+    value: {
+      $type: 'app.bsky.feed.post', createdAt: expiredAt, text: 'Fixture post',
+      embed: { $type: 'app.bsky.embed.external', external: {
+        uri: 'https://fixture.example/article-1', title: 'Fixture article', description: '',
+      } },
+    },
+  };
+  accepted.sqlite.exec('UPDATE media_bluesky_settings SET cooldown_seconds = 3600');
+  await checkExactPostRead(accepted.discovery, Response.json(acceptedPost));
+  const reconciled = accepted.publication(1);
+  assert.equal(reconciled.status, 'posted');
+  assert.equal(reconciled.attempt_count, 5);
+  assert.equal(reconciled.post_uri, acceptedPost.uri);
+  assert.equal(reconciled.post_cid, acceptedPost.cid);
+  assert.equal(reconciled.posted_at, acceptedPost.value.createdAt);
+  assert.equal(accepted.sqlite.prepare('SELECT last_successful_post_at FROM media_bluesky_settings')
+    .get()?.last_successful_post_at, acceptedPost.value.createdAt);
+  assert.equal(accepted.wakes[0]?.delaySeconds, 49 * 60, 'cooldown starts at the remote record creation time');
+  accepted.sqlite.close();
+
+  // A reused key does not establish that the record is this article's post.
+  const unverifiableResponses = [
+    ['wrong record type', Response.json({ ...acceptedPost,
+      value: { ...acceptedPost.value, $type: 'app.bsky.feed.like' } })],
+    ['wrong embed type', Response.json({ ...acceptedPost, value: { ...acceptedPost.value,
+      embed: { ...acceptedPost.value.embed, $type: 'app.bsky.embed.record' } } })],
+    ['different article', Response.json({ ...acceptedPost, value: { ...acceptedPost.value,
+      embed: { ...acceptedPost.value.embed,
+        external: { ...acceptedPost.value.embed.external, uri: 'https://fixture.example/article-2' } } } })],
+    ['missing embed', Response.json({ ...acceptedPost, value: { $type: acceptedPost.value.$type,
+      createdAt: acceptedPost.value.createdAt, text: acceptedPost.value.text } })],
+    ['invalid card description', Response.json({ ...acceptedPost, value: { ...acceptedPost.value,
+      embed: { ...acceptedPost.value.embed,
+        external: { ...acceptedPost.value.embed.external, description: null } } } })],
+    ['unreadable successful response', new Response('{')],
+  ] as const;
+  for (const [description, response] of unverifiableResponses) {
+    const unverifiable = publicationBacklog({ ...ambiguous, attempt_count: 1 }, queued);
+    await checkExactPostRead(unverifiable.discovery, response);
+    const held = unverifiable.publication(1);
+    assert.equal(held.status, 'blocked', description);
+    assert.equal(held.last_error_code, 'bluesky_reconciliation_required');
+    assert.equal(held.attempt_count, 2);
+    assert.equal(held.record_key, '3m3b2aaaaaaaa');
+    assert.equal(held.remote_request_started_at, expiredAt);
+    assert.equal(held.post_uri, null);
+    assert.equal(held.post_cid, null);
+    assert.equal(held.posted_at, null);
+    assert.equal(unverifiable.sqlite.prepare('SELECT last_successful_post_at FROM media_bluesky_settings')
+      .get()?.last_successful_post_at, null);
+    unverifiable.sqlite.close();
+  }
+
+  const conflicting = publicationBacklog({ id: 1, status: 'queued', attempt_count: 0 });
+  conflicting.sqlite.exec(`UPDATE media_bluesky_publications SET record_key = '3m3b2aaaaaaaa';
+    UPDATE media_articles SET og_image_url = 'https://fixture.example/image-1.jpg' WHERE id = 1`);
+  const recordCalls: string[] = [];
+  const networkGuard = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    switch (url.pathname) {
+      case '/image-1.jpg': return new Response(new Uint8Array([1]), { headers: { 'Content-Type': 'image/jpeg' } });
+      case '/article-1': return new Response(null, { status: 404 });
+      case '/xrpc/com.atproto.server.createSession':
+        return Response.json({ accessJwt: 'fixture-jwt', did: 'did:plc:fixture', handle: 'ukaq.co.uk' });
+      case '/xrpc/com.atproto.repo.uploadBlob': return Response.json({ blob: { $type: 'blob' } });
+      case '/xrpc/com.atproto.repo.createRecord':
+        recordCalls.push('create');
+        assert.equal(JSON.parse(String(init?.body)).rkey, '3m3b2aaaaaaaa');
+        return Response.json({ error: 'RecordAlreadyExists' }, { status: 409 });
+      case '/xrpc/com.atproto.repo.getRecord':
+        recordCalls.push('read');
+        assert.equal(url.searchParams.get('rkey'), '3m3b2aaaaaaaa');
+        return Response.json({ ...acceptedPost, value: { ...acceptedPost.value,
+          embed: { ...acceptedPost.value.embed,
+            external: { ...acceptedPost.value.embed.external, uri: 'https://fixture.example/article-2' } } } });
+      default: throw new Error(`Unexpected Bluesky fixture endpoint ${url.pathname}`);
+    }
+  };
+  try {
+    await consumeBluesky(message().value, { ...conflicting.discovery,
+      IMAGES: { async info() {
+        return { format: 'image/jpeg', width: 1280, height: 720 };
+      } } as unknown as ImagesBinding,
+    });
+  } finally {
+    globalThis.fetch = networkGuard;
+  }
+  assert.deepEqual(recordCalls, ['create', 'read']);
+  assert.equal(conflicting.publication(1).status, 'blocked');
+  assert.equal(conflicting.publication(1).last_error_code, 'bluesky_reconciliation_required');
+  assert.equal(conflicting.publication(1).record_key, '3m3b2aaaaaaaa');
+  assert.equal(conflicting.publication(1).posted_at, null);
+  assert.equal(conflicting.sqlite.prepare('SELECT last_successful_post_at FROM media_bluesky_settings')
+    .get()?.last_successful_post_at, null);
+  conflicting.sqlite.close();
+
+  const uncertain = publicationBacklog(ambiguous, queued);
+  uncertain.sqlite.exec('UPDATE media_bluesky_settings SET cooldown_seconds = 3600');
+  await checkExactPostRead(uncertain.discovery);
+  assert.equal(uncertain.publication(1).status, 'blocked');
+  assert.equal(uncertain.publication(1).last_error_code, 'bluesky_reconciliation_required');
+  assert.equal(uncertain.publication(1).attempt_count, 5);
+  assert.equal(uncertain.publication(2).status, 'queued');
+  assert.throws(() => uncertain.sqlite.exec(`INSERT INTO media_bluesky_publications
+    (article_id, publication_key, publication_reason, status, created_at, updated_at)
+    VALUES (1, 'repost-while-uncertain', 'manual_repost', 'queued', 'now', 'now')`),
+  /bluesky_publication_in_progress/);
+  assert.equal(uncertain.wakes[0]?.delaySeconds, 49 * 60, 'a possibly successful dispatch protects cooldown');
+  currentNow += 49 * 60_000;
+  await consumeBluesky(message().value, uncertain.discovery);
+  assert.equal(uncertain.publication(2).attempt_count, 1, 'the reconciliation hold does not strand later work');
+  uncertain.sqlite.close();
+
+  const discoveryConfig = JSON.parse(readFileSync('apps/media-discovery/wrangler.jsonc', 'utf8')) as {
+    queues: { consumers: Array<{ queue: string; max_retries: number }> };
+  };
+  const consumer = discoveryConfig.queues.consumers.find(({ queue }) => queue === 'uk-aq-media-bluesky');
+  assert.equal(consumer?.max_retries, BLUESKY_WAKE_MAX_DELIVERIES - 1);
+  const rollover = publicationBacklog({ id: 1, status: 'posting', attempt_count: 1,
+    last_attempted_at: new Date(currentNow).toISOString() }, queued);
+  rollover.sqlite.prepare(`UPDATE media_bluesky_wakeup_schedule SET state = 'processing', lease_expires_at = ?`)
+    .run(new Date(currentNow + 9 * 60_000).toISOString());
+  const finalDelivery = message(BLUESKY_WAKE_MAX_DELIVERIES);
+  await consumeBluesky(finalDelivery.value, rollover.discovery);
+  assert.equal(finalDelivery.state.acked, true);
+  assert.equal(finalDelivery.state.retry, null);
+  await consumeBluesky(message(BLUESKY_WAKE_MAX_DELIVERIES).value, rollover.discovery);
+  assert.deepEqual(rollover.wakes, [{ delaySeconds: 9 * 60 }], 'only one successor may replace the spent wake');
+  currentNow += 9 * 60_000;
+  await consumeBluesky(message().value, rollover.discovery);
+  assert.deepEqual(rollover.wakes, [{ delaySeconds: 9 * 60 }, { delaySeconds: 60 }]);
+  assert.equal(rollover.publication(1).attempt_count, 1, 'wake renewal cannot expire a publication claim early');
+  rollover.sqlite.close();
 
   const injected = renderBlueskyPost({
     title: 'Air quality title',

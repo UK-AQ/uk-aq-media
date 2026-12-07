@@ -147,15 +147,20 @@ export function deterministicTid(createdAt: string, publicationId: number): stri
 }
 
 export type BlueskyWakeup = { type: 'bluesky_wakeup'; publication_id?: number };
+export const BLUESKY_RECONCILIATION_REQUIRED = 'bluesky_reconciliation_required';
 
 // Use in single-table publication subqueries (including aliased tables).
 export const BLUESKY_IN_PROGRESS_SQL = `(status IN ('queued', 'posting') OR
-  (publication_reason = 'auto_approved' AND status = 'blocked'
-    AND last_error_code = 'thumbnail_pending'))`;
+  (status = 'blocked' AND publication_reason = 'auto_approved' AND last_error_code = 'thumbnail_pending'))`;
+export const BLUESKY_RECONCILIATION_REQUIRED_SQL =
+  `(status = 'blocked' AND last_error_code = '${BLUESKY_RECONCILIATION_REQUIRED}')`;
+export const BLUESKY_MANUAL_PUBLISH_HOLD_SQL =
+  `(${BLUESKY_IN_PROGRESS_SQL} OR ${BLUESKY_RECONCILIATION_REQUIRED_SQL})`;
 
 export function blueskyPublicationStatusLabel(status: string, error: unknown): string {
   if (status === 'blocked' && error === 'thumbnail_pending') return 'Waiting for thumbnail';
   if (status === 'blocked' && error === 'operator_cancelled') return 'Cancelled';
+  if (status === 'blocked' && error === BLUESKY_RECONCILIATION_REQUIRED) return 'Reconciliation required';
   const labels: Record<string, string> = {
     queued: 'Queued', posting: 'Posting', posted: 'Posted', failed: 'Failed', blocked: 'Blocked',
   };
@@ -186,8 +191,13 @@ type BlueskyWakeSettings = {
   cooldown_seconds: number; last_successful_post_at: string | null;
 };
 const WAKE_RECOVERY_MS = 10 * 60 * 1000;
-const WAKE_POSTING_STALE_MS = 10 * 60 * 1000;
+export const BLUESKY_POSTING_STALE_MS = 10 * 60 * 1000;
 const MAX_WAKE_DELAY_SECONDS = 43_200;
+
+// An unresolved dispatch gets reconciled before new work can post. Once parked,
+// its possible post time only protects the remainder of the configured cooldown.
+export const BLUESKY_UNCONFIRMED_DISPATCH_SQL = `SELECT max(remote_request_started_at)
+  FROM media_bluesky_publications WHERE ${BLUESKY_RECONCILIATION_REQUIRED_SQL}`;
 
 export async function scheduleBlueskyWake(db: D1Database, queue: Pick<Queue, 'send'>,
   settings?: BlueskyWakeSettings): Promise<boolean> {
@@ -198,11 +208,15 @@ export async function scheduleBlueskyWake(db: D1Database, queue: Pick<Queue, 'se
   if (!configured || !configured.publishing_enabled ||
     configured.activation_event_id === null) return false;
   const [queued, posting] = await Promise.all([
-    db.prepare(`SELECT next_attempt_at FROM media_bluesky_publications
+    db.prepare(`SELECT next_attempt_at,
+        (${BLUESKY_UNCONFIRMED_DISPATCH_SQL}) AS unconfirmed_dispatch_at
+      FROM media_bluesky_publications
       WHERE status = 'queued'
-      ORDER BY CASE WHEN next_attempt_at IS NULL THEN 0 ELSE 1 END,
+      ORDER BY CASE WHEN remote_request_started_at IS NOT NULL THEN 0 ELSE 1 END,
+        CASE WHEN remote_request_started_at IS NOT NULL THEN id END,
+        CASE WHEN next_attempt_at IS NULL THEN 0 ELSE 1 END,
         next_attempt_at, id LIMIT 1`)
-      .first<{ next_attempt_at: string | null }>(),
+      .first<{ next_attempt_at: string | null; unconfirmed_dispatch_at: string | null }>(),
     db.prepare(`SELECT last_attempted_at FROM media_bluesky_publications
       WHERE status = 'posting'
       ORDER BY CASE WHEN last_attempted_at IS NULL THEN 0 ELSE 1 END,
@@ -215,10 +229,13 @@ export async function scheduleBlueskyWake(db: D1Database, queue: Pick<Queue, 'se
     date && Number.isFinite(Date.parse(date)) ? Date.parse(date) : now;
   const queuedAt = queued ? timestamp(queued.next_attempt_at) : Number.POSITIVE_INFINITY;
   const postingAt = posting ? timestamp(posting.last_attempted_at) +
-    (posting.last_attempted_at ? WAKE_POSTING_STALE_MS : 0) : now;
+    (posting.last_attempted_at ? BLUESKY_POSTING_STALE_MS : 0) : now;
   const cooldownAt = configured.last_successful_post_at
     ? timestamp(configured.last_successful_post_at) + configured.cooldown_seconds * 1000 : now;
-  const desiredAt = Math.max(now, cooldownAt, posting ? postingAt : queuedAt);
+  const unconfirmedCooldownAt = queued?.unconfirmed_dispatch_at
+    ? timestamp(queued.unconfirmed_dispatch_at) + configured.cooldown_seconds * 1000 : now;
+  const desiredAt = Math.max(now, cooldownAt, posting ? postingAt :
+    Math.max(queuedAt, unconfirmedCooldownAt));
   const delaySeconds = Math.min(MAX_WAKE_DELAY_SECONDS,
     Math.max(0, Math.ceil((desiredAt - now) / 1000)));
   // Use stable requested time to avoid millisecond rounding causing a new
@@ -235,30 +252,75 @@ export async function scheduleBlueskyWake(db: D1Database, queue: Pick<Queue, 'se
     ) RETURNING generation`)
     .bind(dueAt, leaseUntil, nowIso, nowIso, dueAt).first<{ generation: number }>();
   if (!claimed) return false;
+  await sendBlueskyWake(db, queue, claimed.generation, delaySeconds);
+  return true;
+}
+
+async function sendBlueskyWake(db: D1Database, queue: Pick<Queue, 'send'>,
+  generation: number, delaySeconds: number): Promise<void> {
   try {
     await queue.send({ type: 'bluesky_wakeup' } satisfies BlueskyWakeup,
       delaySeconds ? { delaySeconds } : undefined);
-    return true;
   } catch (error) {
     // D1 is authoritative. If the send outcome is unknown, a later re-send is
     // safe because only one consumer can acquire the singleton processing slot.
     await db.prepare(`UPDATE media_bluesky_wakeup_schedule
       SET state = 'idle', due_at = NULL, lease_expires_at = NULL, updated_at = ?
       WHERE id = 1 AND generation = ? AND state = 'scheduled'`)
-      .bind(new Date(Date.now()).toISOString(), claimed.generation).run();
+      .bind(new Date(Date.now()).toISOString(), generation).run();
     throw error;
   }
 }
 
-export async function claimBlueskyWake(db: D1Database): Promise<number | null> {
+type DeferredBlueskyWake = { generation: number; retryAt: string };
+type BlueskyWakeClaim = { generation: number; recovered: boolean } |
+  DeferredBlueskyWake | null;
+
+export async function renewBlueskyWake(db: D1Database, queue: Pick<Queue, 'send'>,
+  wake: DeferredBlueskyWake, delaySeconds: number): Promise<boolean> {
+  const now = Date.now();
+  const leaseUntil = new Date(now + delaySeconds * 1000 + WAKE_RECOVERY_MS).toISOString();
+  // The final delivery cannot be retried. Elect one replacement at the
+  // existing lease boundary, with a fresh transport retry budget.
+  const renewed = await db.prepare(`UPDATE media_bluesky_wakeup_schedule
+    SET generation = generation + 1, state = 'scheduled', due_at = ?,
+      lease_expires_at = ?, updated_at = ?
+    WHERE id = 1 AND generation = ? AND state = 'processing' AND lease_expires_at = ?
+    RETURNING generation`)
+    .bind(wake.retryAt, leaseUntil, new Date(now).toISOString(), wake.generation, wake.retryAt)
+    .first<{ generation: number }>();
+  if (!renewed) return false;
+  await sendBlueskyWake(db, queue, renewed.generation, delaySeconds);
+  return true;
+}
+
+export async function claimBlueskyWake(db: D1Database): Promise<BlueskyWakeClaim> {
   const now = new Date(Date.now());
-  const row = await db.prepare(`UPDATE media_bluesky_wakeup_schedule
+  const at = now.toISOString();
+  const leaseUntil = new Date(now.getTime() + WAKE_RECOVERY_MS).toISOString();
+  const scheduled = await db.prepare(`UPDATE media_bluesky_wakeup_schedule
     SET state = 'processing', lease_expires_at = ?, updated_at = ?
     WHERE id = 1 AND state = 'scheduled' AND due_at <= ?
     RETURNING generation`)
-    .bind(new Date(now.getTime() + WAKE_RECOVERY_MS).toISOString(),
-      now.toISOString(), now.toISOString()).first<{ generation: number }>();
-  return row?.generation ?? null;
+    .bind(leaseUntil, at, at).first<{ generation: number }>();
+  if (scheduled) return { generation: scheduled.generation, recovered: false };
+
+  const processing = await db.prepare(`SELECT generation, lease_expires_at
+    FROM media_bluesky_wakeup_schedule WHERE id = 1 AND state = 'processing'`)
+    .first<{ generation: number; lease_expires_at: string }>();
+  if (!processing) return null;
+  if (processing.lease_expires_at > at) {
+    return { generation: processing.generation, retryAt: processing.lease_expires_at };
+  }
+
+  // A redelivered message can also recover a stranded processing lease.
+  // Advance the generation so a previous owner cannot clear the new lease.
+  const recovered = await db.prepare(`UPDATE media_bluesky_wakeup_schedule
+    SET generation = generation + 1, lease_expires_at = ?, updated_at = ?
+    WHERE id = 1 AND generation = ? AND state = 'processing' AND lease_expires_at <= ?
+    RETURNING generation`)
+    .bind(leaseUntil, at, processing.generation, at).first<{ generation: number }>();
+  return recovered ? { generation: recovered.generation, recovered: true } : null;
 }
 
 export async function completeBlueskyWake(db: D1Database, generation: number): Promise<void> {

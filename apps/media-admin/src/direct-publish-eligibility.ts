@@ -40,15 +40,16 @@ export type DirectPublicationHistory = {
   postCount: number;
 };
 
+export function publicationHoldReason(platform: 'bluesky' | 'facebook' | 'threads',
+  history: Pick<DirectPublicationHistory, 'hasInProgress' | 'hasUnknownRemoteState'>): string | null {
+  if (history.hasUnknownRemoteState) return platform === 'bluesky' ? 'reconciliation_required' : 'unknown_remote_state';
+  return history.hasInProgress ? 'publication_in_progress' : null;
+}
+
 export function directPublishState(platform: 'bluesky' | 'facebook' | 'threads', status: Status,
   history: DirectPublicationHistory, platformError: string | null): DirectPublishState {
-  let unavailable: string | null = null;
-  if (status !== 'approved') unavailable = 'article_not_approved';
-  else if (platform !== 'bluesky' && history.hasUnknownRemoteState) {
-    unavailable = 'unknown_remote_state';
-  } else if (history.hasInProgress) {
-    unavailable = 'publication_in_progress';
-  } else unavailable = platformError;
+  const unavailable = status === 'approved'
+    ? publicationHoldReason(platform, history) ?? platformError : 'article_not_approved';
   return { direct_publish_available: unavailable === null,
     direct_publish_reason: unavailable === null
       ? (history.postCount > 0 ? 'manual_repost' : 'manual_post') : null,

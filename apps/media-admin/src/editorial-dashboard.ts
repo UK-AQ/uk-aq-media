@@ -3,7 +3,7 @@ import {
   ArticleStatus, AuthorRuleSchema, HttpError, ImagePolicy,
   PublicationPolicy, domainBlockedSql, domainBoundarySql, normalisedHostnameSql,
   publisherAdmissionSql, publisherDomainsSql, requirePublisherDomainAllowed,
-  BLUESKY_IN_PROGRESS_SQL, blueskyPublicationStatusLabel,
+  BLUESKY_IN_PROGRESS_SQL, BLUESKY_RECONCILIATION_REQUIRED_SQL, blueskyPublicationStatusLabel,
   canonicalizeUrl, canonicalUrlHash, guardianRemotePreviewUrl, json,
   hasPermittedPresentationImage, indexSyndicationHashes, loadSource, localCopyPermissionsMatch,
   isPublisherTenantImageCdnUrl, normaliseArticleAuthorForStorage, permitsImageMetadata, publisherHttpsUrl,
@@ -14,7 +14,7 @@ import {
   SourceSchema, reviewHeadlineClass,
   type Status,
 } from '@uk-aq-media/core';
-import { directPublishState, facebookEligibility } from './direct-publish-eligibility';
+import { directPublishState, facebookEligibility, publicationHoldReason } from './direct-publish-eligibility';
 import {
   admissionApprovalSql, admissionDetails, admissionOpenSql, articleAdmission, loadAdmission, loadArticleAcquisition, publisherAdmissionEvidence,
   recordAdmission, recheckPublisherAdmission,
@@ -522,13 +522,16 @@ async function articleDetail(db: D1Database, id: number, env?: MediaAdminEnv): P
       observation_count FROM media_article_discovery_evidence WHERE article_id = ?
       ORDER BY last_seen_at DESC LIMIT 25`).bind(id).all(),
     db.prepare(`SELECT id, publication_reason, status, post_uri, posted_at, last_error_code,
-      next_attempt_at, created_at FROM media_bluesky_publications WHERE article_id = ?
+      attempt_count, last_attempted_at, next_attempt_at, created_at
+      FROM media_bluesky_publications WHERE article_id = ?
       ORDER BY id DESC LIMIT 25`).bind(id).all(),
     db.prepare(`SELECT count(*) AS publication_count,
       count(*) FILTER (WHERE status = 'posted') AS post_count,
-      count(*) FILTER (WHERE ${BLUESKY_IN_PROGRESS_SQL}) AS in_progress_count
+      count(*) FILTER (WHERE ${BLUESKY_IN_PROGRESS_SQL}) AS in_progress_count,
+      count(*) FILTER (WHERE ${BLUESKY_RECONCILIATION_REQUIRED_SQL}) AS reconciliation_required_count
       FROM media_bluesky_publications WHERE article_id = ?`)
-      .bind(id).first<{ publication_count: number; post_count: number; in_progress_count: number }>(),
+      .bind(id).first<{ publication_count: number; post_count: number;
+        in_progress_count: number; reconciliation_required_count: number }>(),
     db.prepare(`SELECT id, publication_reason, status, attempt_count, facebook_post_id,
       facebook_permalink_url, last_error_code, next_attempt_at, remote_request_started_at,
       unknown_at, reconciled_at, reconciliation_method, created_at, last_attempted_at,
@@ -579,10 +582,13 @@ async function articleDetail(db: D1Database, id: number, env?: MediaAdminEnv): P
     ? await facebookEligibility(db, [{ id, title: String(article.title),
       publisher: String(article.publisher), canonical_url: String(article.canonical_url) }])
     : null;
-  const blueskyDirect = directPublishState('bluesky', article.status as Status,
-    { hasInProgress: (blueskyCount?.in_progress_count ?? 0) > 0,
-      hasUnknownRemoteState: false, postCount: blueskyCount?.post_count ?? 0 },
-    thumbnailEligible ? null : 'thumbnail_missing');
+  const blueskyHistory = { hasInProgress: (blueskyCount?.in_progress_count ?? 0) > 0,
+    hasUnknownRemoteState: (blueskyCount?.reconciliation_required_count ?? 0) > 0,
+    postCount: blueskyCount?.post_count ?? 0 };
+  const thumbnailError = thumbnailEligible ? null : 'thumbnail_missing';
+  const blueskyDirect = directPublishState('bluesky', article.status as Status, blueskyHistory, thumbnailError);
+  const manualPostUnavailableReason = manualPostReason
+    ? publicationHoldReason('bluesky', blueskyHistory) ?? thumbnailError : null;
   const facebookDirect = directPublishState('facebook', article.status as Status,
     { hasInProgress: (facebookCount?.in_progress_count ?? 0) > 0,
       hasUnknownRemoteState: (facebookCount?.unknown_remote_count ?? 0) > 0,
@@ -642,15 +648,13 @@ async function articleDetail(db: D1Database, id: number, env?: MediaAdminEnv): P
     guardian_rss_route_keys: guardianRssRouteKeys,
     bluesky: { post_count: blueskyCount?.post_count ?? 0,
       publication_count: blueskyCount?.publication_count ?? 0,
+      reconciliation_required_count: blueskyCount?.reconciliation_required_count ?? 0,
       latest_status: blueskyPublications[0]?.status ?? null,
       ...blueskyDirect,
       latest_status_label: blueskyPublications[0]?.status_label ?? null,
-      manual_post_available: manualPostReason !== null && thumbnailEligible &&
-        (blueskyCount?.in_progress_count ?? 0) === 0,
+      manual_post_available: manualPostReason !== null && manualPostUnavailableReason === null,
       manual_post_reason: manualPostReason,
-      manual_post_unavailable_reason: manualPostReason
-        ? (blueskyCount?.in_progress_count ?? 0) > 0 ? 'publication_in_progress'
-          : !thumbnailEligible ? 'thumbnail_missing' : null : null,
+      manual_post_unavailable_reason: manualPostUnavailableReason,
       thumbnail_eligible: thumbnailEligible, publications: blueskyPublications },
     facebook: { post_count: facebookCount?.post_count ?? 0,
       publication_count: facebookCount?.publication_count ?? 0,

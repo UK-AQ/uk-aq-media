@@ -713,19 +713,22 @@ https://ukaq.co.uk/
 
 `uk-aq-media-bluesky` is a dedicated serialized Queue, produced by admin and discovery
 as `MEDIA_BLUESKY_QUEUE` and consumed by `media-discovery`. Queue messages are bounded
-wake-ups only; D1 selects the oldest queued id. The default ten-minute cooldown is
-computed from `last_successful_post_at`. Delayed Queue wakes enforce it, while the active
-central `POST /scheduler/run` two-hour path, the dormant native scheduler fallback,
-and post-discovery reconciliation recover lost wake-ups. A stale `posting` claim is
-recovered after ten minutes. Transient retry eligibility is persisted as `next_attempt_at`,
-so an early duplicate wake cannot bypass bounded exponential backoff. Success and terminal
-failure both schedule the next eligible backlog wake; only successful posts start cooldown.
-A non-stale `posting` claim is a global backlog barrier: no later queued publication is
-claimed until that claim resolves or reaches its ten-minute stale-recovery threshold.
-The earliest live claim schedules the next wake for that threshold (subject to any
-successful-post cooldown), rather than allowing an immediately eligible queued row to
-force an early wake. This preserves durable oldest-first processing and cooldown safety
-across the remote-success/D1-crash window, while avoiding a two-hour reconciliation wait.
+wake-ups. D1 selects the oldest eligible queued publication and gives unresolved dispatches
+priority to protect cooldown. A redelivered wake can defer to the ten-minute processing
+lease deadline and take over the expired lease. The central `POST /scheduler/run` path
+and normal reconciliation still recover lost deliveries. Retry eligibility is persisted
+as `next_attempt_at` and active `posting` claims hold the backlog until they resolve or expire.
+
+Each publication claim counts against the five-attempt limit, including claims abandoned
+when a Worker terminates. A confirmed thumbnail wait preserves the automatic intent for
+later release. Abandoned claims with no possible dispatch fail at exhaustion. A possible
+dispatch gets one last read-only reconciliation when further publication attempts stop.
+An unresolved result appears as **Reconciliation required** and prevents a new key for
+that article. Other articles can continue once the cooldown from the last confirmed post
+or any newer parked dispatch has elapsed. A parked dispatch does not change `last_successful_post_at`.
+Article detail includes `reconciliation_required_count`, per-publication attempt count
+and last attempt time. Manual publication eligibility reports `reconciliation_required`
+for the hold and `publication_in_progress` for queued, posting or thumbnail-waiting work.
 
 The consumer reuses the existing source-scoped remote-preview validator/fetcher, accepts
 only a bounded current image type/size, uploads a blob, and always creates an explicit
@@ -733,9 +736,14 @@ only a bounded current image type/size, uploads a blob, and always creates an ex
 XRPC endpoints directly (session, blob upload, and `com.atproto.repo.createRecord`) with
 a common 15-second timeout covering both the request and bounded JSON body consumption to
 avoid a larger runtime SDK. Each publication persists a valid deterministic TID record
-key before the remote write; retries read that same record after an existing-record
-response, closing the remote-write/D1 crash duplicate window. Bounded failure codes are
-stored; no raw upstream body or credential is persisted or logged.
+key before the remote write. A retry after possible dispatch reads that exact record before
+preparing the thumbnail. Both that lookup and the read following a create conflict
+require a valid post reference, creation time and `app.bsky.feed.post` with an external
+card whose `external.uri` exactly matches the stored canonical article URL. An occupied
+key with an unverifiable record goes directly to **Reconciliation required** and stays
+attached to the original publication. Bounded stage logs identify claim, image, metadata,
+authentication, upload, record and database work.
+Failure codes and attempt counts are stored, with publisher content and credentials kept out of logs.
 Authentication rate limiting (`429`), provider `5xx`, network failures and timeouts are
 transient; definite invalid credentials remain the permanent `bluesky_auth_failed` code.
 The existing ten-second thumbnail timeout likewise remains active through image-body

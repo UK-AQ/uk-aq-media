@@ -219,7 +219,8 @@ let visibleImageRequests = 0;
 globalThis.fetch = async () => {
   visibleImageRequests++;
   return visibleImageRequests === 1
-    ? new Response('<head><title>Article without social image</title></head>',
+    ? new Response('<head><title>Article without social image</title>' +
+      '<meta name="description" content="An external-card description"></head>',
       { headers: { 'Content-Type': 'text/html' } })
     : new Response(`<body>
         <header><img src="https://publisher.example/logo.png" width="40" height="40"></header>
@@ -236,6 +237,12 @@ try {
   assert.equal(visible.previewUrl, 'https://publisher.example/hero-1280.jpg');
   assert.equal(visible.previewError, null);
   assert.equal(visibleImageRequests, 2);
+  visibleImageRequests = 0;
+  const card = await fetchArticleHeadMetadata(article.canonical_url, source, undefined, { cardTextOnly: true });
+  assert.equal(card.htmlTitle, 'Article without social image');
+  assert.equal(card.htmlDescription, 'An external-card description');
+  assert.equal(card.previewUrl, null);
+  assert.equal(visibleImageRequests, 1);
 } finally { globalThis.fetch = originalFetch; }
 
 const reclCodeSource: Source = {
