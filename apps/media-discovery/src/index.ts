@@ -92,6 +92,15 @@ function noStore(value: unknown, status = 200): Response {
   return response;
 }
 
+async function enqueueSyndicationIndex(env: MediaDiscoveryEnv, hashes: string[]): Promise<void> {
+  const messages = [];
+  for (let i = 0; i < hashes.length; i += SYNDICATION_INDEX_BATCH) {
+    messages.push({ body: { type: 'syndication_index' as const,
+      hashes: hashes.slice(i, i + SYNDICATION_INDEX_BATCH) } });
+  }
+  await env.MEDIA_DISCOVERY_QUEUE.sendBatch(messages);
+}
+
 async function handleGdeltIngest(request: Request, env: MediaDiscoveryEnv,
   pathname: string): Promise<Response> {
   if (request.method !== 'POST') {
@@ -111,7 +120,7 @@ async function handleGdeltIngest(request: Request, env: MediaDiscoveryEnv,
       return noStore(await startGdeltFile(env.MEDIA_DB, body));
     }
     if (pathname === '/gdelt/web-ngrams/files/chunk') {
-      return noStore(await ingestGdeltChunk(env.MEDIA_DB, body));
+      return noStore(await ingestGdeltChunk(env.MEDIA_DB, body, new Date(), hashes => enqueueSyndicationIndex(env, hashes)));
     }
     if (pathname === '/gdelt/web-ngrams/files/complete') {
       return noStore(await completeGdeltFile(env.MEDIA_DB, body));
@@ -427,14 +436,7 @@ export default {
           continue;
         }
         await runSourceScan(env.MEDIA_DB, parsed.data.source_key, parsed.data.route_key,
-          message.id, message.attempts, configuredDisplayTitleAi(env), async hashes => {
-            const messages = [];
-            for (let i = 0; i < hashes.length; i += SYNDICATION_INDEX_BATCH) {
-              messages.push({ body: { type: 'syndication_index' as const,
-                hashes: hashes.slice(i, i + SYNDICATION_INDEX_BATCH) } });
-            }
-            await env.MEDIA_DISCOVERY_QUEUE.sendBatch(messages);
-          });
+          message.id, message.attempts, configuredDisplayTitleAi(env), hashes => enqueueSyndicationIndex(env, hashes));
         if (ctx) ctx.waitUntil(wakeNewsEmailOutbox(env));
         await reconcileSocialQueues(env);
         message.ack();

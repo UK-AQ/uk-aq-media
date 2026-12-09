@@ -1,4 +1,5 @@
-import { HttpError, json, z, populateSyndicationMetadata, publicSyndicationVisibilitySql,
+import { handleSyndicationEditorial } from './syndication-editorial';
+import { ArticleStatus, diagnoseSyndicationMetadata, HttpError, json, z, populateSyndicationMetadata, publicSyndicationVisibilitySql,
   reconcileHomepageLatestSixStatement, SYNDICATION_NORMALISATION } from '@uk-aq-media/core';
 
 const MemberDecision = z.object({
@@ -19,7 +20,7 @@ type Group = { id: number; normalised_title: string; representative_article_id: 
 type Member = { id: number; title: string; publisher: string; canonical_url: string;
   original_url: string; canonical_url_hash: string; published_at: string | null;
   discovered_at: string; status: string; metadata_revision: number; publisher_domain: string;
-  classification: string | null; suppress: number | null; evidence_type: string | null;
+  classification: string | null; different_reporting: number; suppress: number | null; evidence_type: string | null;
   rationale: string | null; reviewed_at: string | null; decision_current: number; public_suppressed: number };
 type Receipt = { id: number; group_id: number; revision: number; request_json: string;
   action: string; before_json: string; after_json: string; created_at: string };
@@ -74,6 +75,8 @@ const MEMBER_SQL = `SELECT a.id, a.title, a.publisher, a.canonical_url, a.origin
   CASE WHEN a.status = 'approved' AND NOT (${publicSyndicationVisibilitySql('a')})
     THEN 1 ELSE 0 END AS public_suppressed,
   r.classification, r.suppress, r.evidence_type, r.rationale, r.reviewed_at,
+  EXISTS (SELECT 1 FROM media_syndication_different_reporting different
+    WHERE different.group_id = m.group_id AND different.article_id = m.article_id) AS different_reporting,
   CASE WHEN r.member_metadata_revision = m.revision AND rm.valid = 1
     AND rm.group_id = g.id AND r.representative_metadata_revision = rm.revision
     THEN 1 ELSE 0 END AS decision_current
@@ -107,9 +110,8 @@ async function list(db: D1Database, url: URL): Promise<Response> {
     if (view === 'open' && g.representative_article_id !== null) {
       const pending = await db.prepare(`${MEMBER_SQL} AND a.id <> ?
         AND m.publisher_domain <> (SELECT publisher_domain FROM media_syndication_metadata WHERE article_id = ?)
-        AND (r.classification IS NULL OR r.classification <> 'not_duplicate'
-          OR r.member_metadata_revision <> m.revision OR r.representative_metadata_revision <> rm.revision
-          OR rm.valid <> 1 OR rm.group_id <> g.id) LIMIT 1`)
+        AND NOT EXISTS (SELECT 1 FROM media_syndication_different_reporting different
+          WHERE different.group_id = m.group_id AND different.article_id = m.article_id) LIMIT 1`)
         .bind(id, g.representative_article_id, g.representative_article_id).first();
       if (!pending) continue;
     }
@@ -263,25 +265,44 @@ async function decide(db: D1Database, request: Request, id: number): Promise<Res
   return json({ decision: saved, replayed: false });
 }
 
+async function indexHighWater(db: D1Database): Promise<number> {
+  const row = await db.prepare('SELECT coalesce(max(id), 0) AS id FROM media_articles').first<{ id: number }>();
+  return row!.id;
+}
+
 // Caller MUST have verified the existing Media admin bearer credential first.
 export async function handleSyndicationAdmin(request: Request, url: URL, db: D1Database):
 Promise<Response | null> {
   if (!url.pathname.startsWith('/admin/syndication')) return null;
+  const editorial = await handleSyndicationEditorial(request, url, db, body);
+  if (editorial) return editorial;
   if (url.pathname === '/admin/syndication') {
     if (request.method !== 'GET') throw new HttpError(405, 'method_not_allowed');
     return list(db, url);
+  }
+  if (url.pathname === '/admin/syndication/metadata-diagnostics') {
+    if (request.method !== 'GET') throw new HttpError(405, 'method_not_allowed');
+    parameters(url, ['after', 'through_id', 'status']);
+    const status = url.searchParams.get('status');
+    if (status !== null && !ArticleStatus.safeParse(status).success) throw new HttpError(400, 'invalid_status');
+    const after = integer(url.searchParams.get('after'));
+    const rawThrough = url.searchParams.get('through_id');
+    const through = rawThrough === null ? await indexHighWater(db) : integer(rawThrough);
+    if (after > through) throw new HttpError(400, 'invalid_syndication_population_range');
+    return json(await diagnoseSyndicationMetadata(db, after, through, status));
   }
   if (url.pathname === '/admin/syndication/metadata-populate') {
     if (request.method !== 'POST') throw new HttpError(405, 'method_not_allowed');
     parameters(url, []);
     const parsed = z.object({ after_id: z.number().int().nonnegative(),
       through_id: z.number().int().nonnegative().optional(),
+      missing_only: z.boolean().optional(), status: ArticleStatus.optional(),
       confirm_metadata_only: z.literal(true) }).strict().safeParse(await body(request));
     if (!parsed.success) throw new HttpError(400, 'invalid_syndication_population_request');
-    const through = parsed.data.through_id ?? (await db.prepare(`SELECT coalesce(max(id), 0) AS id
-      FROM media_articles`).first<{ id: number }>())!.id;
+    const through = parsed.data.through_id ?? await indexHighWater(db);
     if (parsed.data.after_id > through) throw new HttpError(400, 'invalid_syndication_population_range');
-    return json(await populateSyndicationMetadata(db, parsed.data.after_id, through));
+    return json(await populateSyndicationMetadata(db, parsed.data.after_id, through,
+      parsed.data.missing_only, parsed.data.status ?? null));
   }
   const match = /^\/admin\/syndication\/([1-9]\d*)(\/decisions)?$/.exec(url.pathname);
   if (!match) throw new HttpError(404, 'not_found');

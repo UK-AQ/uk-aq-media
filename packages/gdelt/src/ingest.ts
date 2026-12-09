@@ -1,7 +1,7 @@
 import {
   SourceSchema, canonicalizeUrl, canonicalUrlHash, publisherHttpsUrl,
   blockedPublisherHosts, publisherAdmissionSql,
-  reconcileHomepageLatestSix, indexSyndicationHashes, type DiscoveredArticle, type Source,
+  prospectiveSyndicationStatements, reconcileHomepageLatestSix, indexSyndicationHashes, type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import {
   mediaDeterministicRelevanceFilter, normalisePublisherHeadline, verifiedPublisherName,
@@ -265,7 +265,8 @@ function discoveredArticle(candidate: PreparedCandidate, source: Source): Discov
 }
 
 export async function ingestGdeltChunk(db: D1Database, input: unknown,
-  now = new Date()): Promise<{ ok: true; replayed: boolean; candidate_count: number; blocked_skipped: number }> {
+  now = new Date(), enqueueSyndication?: (hashes: string[]) => Promise<void>):
+  Promise<{ ok: true; replayed: boolean; candidate_count: number; blocked_skipped: number }> {
   const data = GdeltChunkSchema.parse(input);
   const run = await loadRun(db, data.run_id);
   validateFileInRun(run, data.file_stamp);
@@ -311,6 +312,8 @@ export async function ingestGdeltChunk(db: D1Database, input: unknown,
   const promotionCandidates: PreparedCandidate[] = [];
   const metadataSeeds: Parameters<typeof seedArticleMetadataWork>[1] = [];
   let relevanceFiltered = 0;
+  const syndicationToken = crypto.randomUUID();
+  const freshManualArticles: DiscoveredArticle[] = [];
   for (const candidate of prepared) {
     if (candidate.publisher_scope === 'uk') uk++;
     else if (candidate.publisher_scope === 'non_uk') nonUk++;
@@ -333,7 +336,9 @@ export async function ingestGdeltChunk(db: D1Database, input: unknown,
     if (deferral) { statements.push(deferral); continue; }
     if (publisherAdmissionEvidence(candidate.input, false, timestamp).deferred) continue;
     const isNewIdentity = !existingArticleHashes.has(article.canonical_url_hash);
-    statements.push(persistArticle(db, source, article, [], null, timestamp, isNewIdentity, 'gdelt'));
+    statements.push(persistArticle(db, source, article, [], null, timestamp, isNewIdentity,
+      'gdelt', undefined, syndicationToken));
+    if (isNewIdentity && source.publication_policy === 'manual') freshManualArticles.push(article);
     if (source.image_policy === 'remote_preview') {
       metadataSeeds.push({ hash: article.canonical_url_hash, status: 'pending', fresh: isNewIdentity });
     }
@@ -375,20 +380,33 @@ export async function ingestGdeltChunk(db: D1Database, input: unknown,
       prepared.filter(candidate => !existingCandidateMap.has(candidate.canonical_url_hash)).length,
       prepared.filter(candidate => existingCandidateMap.has(candidate.canonical_url_hash)).length,
       uk, nonUk, unknown, relevanceFiltered, timestamp));
-  try { await db.batch(statements); }
-  catch (error) {
-    const replay = await db.prepare(`SELECT payload_hash, uk_promoted FROM media_gdelt_file_chunks
+  const ruleStatements = await prospectiveSyndicationStatements(db, syndicationToken, freshManualArticles);
+  const replayChunk = () => db.prepare(`SELECT payload_hash, uk_promoted FROM media_gdelt_file_chunks
       WHERE file_stamp = ? AND chunk_index = ?`).bind(data.file_stamp, data.chunk_index)
       .first<{ payload_hash: string; uk_promoted: number }>();
-    if (replay?.payload_hash === payloadHash) {
-      if (replay.uk_promoted > 0) await reconcileHomepageLatestSix(db);
-      return { ok: true, replayed: true, candidate_count: prepared.length,
-        blocked_skipped: await chunkBlockedCount(db, data.file_stamp, data.chunk_index) };
+  const commitChunk = async () => {
+    try { await db.batch([...statements, ...ruleStatements]); }
+    catch (error) {
+      if (!ruleStatements.length || await replayChunk()) throw error;
+      console.warn(JSON.stringify({ event: 'syndication_prospective_batch_failed',
+        file_stamp: data.file_stamp, chunk_index: data.chunk_index }));
+      await db.batch(statements);
     }
-    throw error;
+  };
+  try { await commitChunk(); }
+  catch (error) {
+    const replay = await replayChunk();
+    if (replay?.payload_hash !== payloadHash) throw error;
+    if (replay.uk_promoted > 0) await reconcileHomepageLatestSix(db);
+    return { ok: true, replayed: true, candidate_count: prepared.length,
+      blocked_skipped: await chunkBlockedCount(db, data.file_stamp, data.chunk_index) };
   }
   if (promoted > 0 || prepared.some(candidate => existingArticleHashes.has(candidate.canonical_url_hash))) {
-    await indexSyndicationHashes(db, hashes);
+    if (!await indexSyndicationHashes(db, hashes) && enqueueSyndication) {
+      try { await enqueueSyndication(hashes); }
+      catch { console.warn(JSON.stringify({ event: 'syndication_metadata_enqueue_failed',
+        file_stamp: data.file_stamp, chunk_index: data.chunk_index })); }
+    }
     await reconcileHomepageLatestSix(db);
   }
   return { ok: true, replayed: false, candidate_count: prepared.length,

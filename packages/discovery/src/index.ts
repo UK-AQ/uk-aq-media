@@ -2,7 +2,7 @@ import {
   z, deleteArticleBodyTerms, feedBodySearchTerms, loadAuthorRules, loadSource, permitsAi,
   replaceArticleBodyTerms, blockedPublisherHosts, findPublisherDomainBlock,
   publisherHostname, publisherDomains, publisherAdmissionSql, requirePublisherDomainAllowed, HttpError, permitsImageMetadata,
-  reconcileHomepageLatestSix, type AuthorRule, type Source, type DiscoveredArticle,
+  prospectiveSyndicationStatements, indexSyndicationHashes, reconcileHomepageLatestSix, type AuthorRule, type Source, type DiscoveredArticle,
 } from '@uk-aq-media/core';
 import {
   D1DisplayTitleNeuronLedger, DISPLAY_TITLE_AI_THRESHOLD, LocalRequestBudget,
@@ -222,6 +222,7 @@ type ClaimedTitleArticle = {
   id: number;
   title: string;
   author: string | null;
+  updated_at: string;
 };
 
 async function claimEligibleTitleArticle(db: D1Database, sourceKey: string,
@@ -237,7 +238,7 @@ async function claimEligibleTitleArticle(db: D1Database, sourceKey: string,
       AND ai_title_attempted_at IS NULL
       AND ${publisherAdmissionSql([article.canonical_url, article.original_url, ...(article.publisher_resolved_urls ?? [])])}
       AND length(title) > ?
-    RETURNING id, title, author`).bind(claimedAt, article.canonical_url_hash, sourceKey,
+    RETURNING id, title, author, updated_at`).bind(claimedAt, article.canonical_url_hash, sourceKey,
       DISPLAY_TITLE_AI_THRESHOLD)
     .first<ClaimedTitleArticle>();
 }
@@ -315,14 +316,14 @@ async function generateDisplayTitleSuggestions(db: D1Database, source: Source,
         ai_title_suggestion = ?, ai_title_suggestion_state = 'accepted',
         ai_title_model = ?, ai_title_prompt_version = ?, ai_title_generated_at = ?,
         ai_title_decided_at = ?, updated_at = ?
-        WHERE id = ? AND ai_title_attempted_at = ?
+        WHERE id = ? AND ai_title_attempted_at = ? AND title = ? AND updated_at = ?
           AND ${publisherAdmissionSql([article.canonical_url, article.original_url, ...(article.publisher_resolved_urls ?? [])])}
           AND status IN ('pending', 'approved')
           AND display_title IS NULL AND ai_title_suggestion IS NULL
           AND ai_title_suggestion_state IS NULL
         RETURNING id`).bind(outcome.title, outcome.title, outcome.provenance.model,
           outcome.provenance.version, outcome.provenance.generated_at, acceptedAt,
-          acceptedAt, claimed.id, claimedAt).first<{ id: number }>();
+          acceptedAt, claimed.id, claimedAt, claimed.title, claimed.updated_at).first<{ id: number }>();
       if (stored) displayTitleChanged = true;
       else {
         console.warn(JSON.stringify({ event: 'display_title_ai_store_skipped',
@@ -726,7 +727,7 @@ export async function runSourceScan(db: D1Database, sourceKey: string, routeKey:
         ? `author-auto:${runId}:${article.canonical_url_hash}` : null;
       const isNewIdentity = !existingHashes.has(article.canonical_url_hash);
       statements.push(persistArticle(db, source, article, matchedRules, approvalObservationKey,
-        now, isNewIdentity));
+        now, isNewIdentity, 'publisher', undefined, providerKey === 'publisher_rss' ? runId : undefined));
       const possibleDuplicateHold = persistPossibleDuplicateHold(
         db, source, article, matchedRules, now, isNewIdentity,
       );
@@ -762,7 +763,21 @@ export async function runSourceScan(db: D1Database, sourceKey: string, routeKey:
         existingHashes.has(article.canonical_url_hash)).length,
       statements: statements.length,
     };
-    await db.batch(statements);
+    const ruleStatements = providerKey === 'publisher_rss' && source.publication_policy === 'manual'
+      ? await prospectiveSyndicationStatements(db, runId, acceptedArticles.filter(article =>
+        !existingHashes.has(article.canonical_url_hash) &&
+        publicationAuthorRule(acceptedRules.get(article.canonical_url_hash) ?? [])?.publication_policy !== 'auto_approve'))
+      : [];
+    try { await db.batch([...statements, ...ruleStatements]); }
+    catch (error) {
+      if (!ruleStatements.length) throw error;
+      const committed = await db.prepare(`SELECT 1 FROM media_discovery_runs
+        WHERE id = ? AND status = 'succeeded'`).bind(runId).first();
+      if (!committed) {
+        console.warn(JSON.stringify({ event: 'syndication_prospective_batch_failed', run_id: runId }));
+        await db.batch(statements);
+      }
+    }
     for (const listing of releaseObservations.slice(0, 2)) {
       try { await recheckPublisherAdmission(db, listing.canonical_url_hash, { listing,
         provenance: { source_key: sourceKey, provider_key: providerKey, route_key: routeKey ?? sourceKey } }); }
@@ -772,7 +787,10 @@ export async function runSourceScan(db: D1Database, sourceKey: string, routeKey:
     catch { console.warn(JSON.stringify({ event: 'review_excerpt_unavailable' })); }
     if (enqueueSyndication && acceptedHashes.length) {
       try { await enqueueSyndication(acceptedHashes); }
-      catch { console.warn(JSON.stringify({ event: 'syndication_metadata_enqueue_failed' })); }
+      catch {
+        console.warn(JSON.stringify({ event: 'syndication_metadata_enqueue_failed', run_id: runId }));
+        await indexSyndicationHashes(db, acceptedHashes);
+      }
     }
     // Body indexing is separately permission-gated and best effort: discovery remains valid if
     // derived-index refresh fails. Feed HTML is never written to durable storage.

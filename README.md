@@ -182,10 +182,16 @@ This README describes this implementation, not a replacement contract.
 | `scripts` | Seed validation/generation and local Wrangler tools |
 | `docs/phase-1-handover.md` | Manual setup/deployment commands, validation evidence, real-operation checks and rollback |
 
-Use Node 22.12+ and npm. From this repository root:
+Use Node.js 22.12+ and npm. Local D1 migration setup requires the repository's
+pinned Wrangler version, `4.172.1`, installed with `npm ci`. Wrangler `4.132.0`
+can fail at migration `0055` because its local SQL splitter truncates trigger
+statements. The `4.172.1` pin has been verified to replay all 75 existing migrations.
+
+From this repository root:
 
 ```sh
 npm ci
+npx wrangler --version  # Expected: 4.172.1
 npm run types
 npm run check
 npx wrangler d1 migrations apply MEDIA_DB --local --config apps/media-discovery/wrangler.jsonc
@@ -327,6 +333,10 @@ Editorial admin requests require `Authorization: Bearer <UK_AQ_MEDIA_ADMIN_TOKEN
 - `PUT /admin/articles/:id/display-title` with
   `{ "display_title": "Human wording" }` — set/change a human-origin title for any
   article; use `{ "display_title": null }` to clear it and restore publisher-title fallback.
+- `GET /admin/display-title-repair?after_id=0` — preview up to 25 matches with before/after
+  AI titles, skipped fields and row counts. Follow `next_after_id` until it is null.
+- `PUT /admin/display-title-repair` with `{"articles":[{"id":123,"repair_token":"…"}]}`
+  — apply up to 25 reviewed proposals from a preview. See [TEST title repair](#test-title-repair).
 - `POST /admin/articles/:id/guardian-image-refresh/preview` with
   optional `{ "route_key": "guardian-environment" }` — check the preferred bounded Guardian RSS
   route first when supplied, then use the configured routes if needed. Return the stored
@@ -368,6 +378,70 @@ A state change and append-only event commit atomically through SQL triggers.
 `MEDIA_SYNC_TOKEN` is reserved for later read-only `/sync` endpoints and is never
 accepted by `/admin`; no sync endpoint or MySQL mirror is implemented in this phase.
 Source policy editing, UK AQ text/tag editing and dashboard UI are also deferred.
+
+### TEST title repair
+
+After authorised deployment through **Deploy UK AQ Media**, use the existing TEST Admin
+Worker URL and bearer token. This change has no D1 migration.
+
+1. Observe a normal TEST discovery run. On an eligible new Air Quality News or Guardian
+   article with a publisher headline longer than 66 Unicode characters, check the article
+   detail for a clean, at-most-66-character v4 suggestion and the usual automatic AI-origin
+   display title. Check `GET /admin/ai-usage` before and after the generation checks for
+   normal request/token/neuron accounting. Use a headline of 66 Unicode characters or fewer as a threshold control when one
+   appears in the same run.
+2. In the TEST editorial Title panel, refresh the AI suggestion on an existing article.
+   The API equivalent is `POST /admin/articles/:id/display-title/generate-ai` with a unique
+   `Idempotency-Key` header (a UUID is suitable). Compare `GET /admin/articles/:id` before
+   and after. The refreshed v4 suggestion should be Pending, with its existing display
+   title, publisher headline and article status preserved. Check meaningful punctuation
+   in the generated examples where the publisher wording supports it.
+3. Preview one page with the following command. Inspect the before/after proposals and
+   skipped fields. For each additional page set `after_id` to the returned
+   `next_after_id`, and save a separate preview. Sum page counts for the inspection.
+   If no affected TEST records exist, record that limitation.
+
+   ```bash
+   after_id=0
+   curl --fail-with-body -sS -H "Authorization: Bearer ${UK_AQ_MEDIA_ADMIN_TOKEN}" \
+     "${UK_AQ_MEDIA_ADMIN_URL}/admin/display-title-repair?after_id=${after_id}" \
+     -o "title-repair-preview-${after_id}.json"
+   jq . "title-repair-preview-${after_id}.json"
+   ```
+
+4. Save before/after article detail and history for selected records, including a
+   publicly visible AI title and a human title if available. Note the public homepage
+   generation before applying. After reviewing the page and obtaining authorisation
+   for repair, build the request below and retain only the reviewed article IDs. Submit
+   it if `articles` contains at least one entry.
+
+   ```bash
+   jq '{articles: [.articles[] | select(.repair_token != null) | {id, repair_token}]}' \
+     "title-repair-preview-${after_id}.json" > "title-repair-apply-${after_id}.json"
+   curl --fail-with-body -sS -X PUT -H "Authorization: Bearer ${UK_AQ_MEDIA_ADMIN_TOKEN}" \
+     -H 'Content-Type: application/json' --data-binary "@title-repair-apply-${after_id}.json" \
+     "${UK_AQ_MEDIA_ADMIN_URL}/admin/display-title-repair"
+   ```
+
+5. Compare `matched`, `changed` and `skipped` and the returned IDs. Re-preview skipped
+   IDs before retrying any stale proposal. Compare publisher and human titles, suggestion
+   decisions, AI timestamps, model/prompt provenance, article status and publication
+   history with the saved baseline. Only repaired AI wording and ordinary article update
+   metadata should differ. Verify no new AI request, article event, social intent or News
+   email event is attributable to repair. Read-only TEST D1 inspection can compare
+   `media_news_approval_events` for the repaired article IDs.
+6. Reload the TEST article preview and check the approved article in `GET /articles`
+   once its existing five-minute cache has refreshed. If the article is in the public
+   latest six, fetch `GET /articles/homepage/version` and then
+   `GET /articles/homepage?generation=<returned generation>`. Confirm the new snapshot
+   shows the corrected wording. A suggestion-only repair should leave public wording
+   and the homepage generation unchanged when there are no other feed changes. Replay
+   the same PUT and verify `changed: 0`,
+   with the previously repaired IDs skipped, then confirm a fresh preview has no
+   remaining proposal for them.
+
+Retain the reviewed previews as before-values for an operator-reviewed data rollback if
+needed. Rolling back the Worker deployment does not reverse already applied repairs.
 
 ### Read-only News email delivery capability
 
@@ -629,9 +703,10 @@ AI never participates in relevance, approval or article-state decisions.
 
 Workers AI uses configured model `MEDIA_AI_MODEL` (initially
 `@cf/meta/llama-3.3-70b-instruct-fp8-fast`), prompt version
-`media-display-title-v3`, temperature 0, JSON-schema output and a 64-token response
-bound, with each inference aborted after 20 seconds. Local validation rejects empty, malformed, multiline, control-character or
-over-66-character output. Successful routine suggestions are accepted immediately as AI-origin display titles while
+`media-display-title-v4`, temperature 0, JSON-schema output and a 64-token response
+bound, with each inference aborted after 20 seconds. The shared parser strips stray leading
+colons and semicolons after Unicode normalisation and validates the remaining title.
+Malformed, multiline, control-character or otherwise invalid results fail local validation. Successful routine suggestions are accepted immediately as AI-origin display titles while
 retaining the accepted suggestion and full model, prompt and timestamp provenance. Historical
 or explicitly generated Pending suggestions remain available to the manual Accept/Reject controls.
 Public responses continue exposing only `display_title` plus the original `title`.

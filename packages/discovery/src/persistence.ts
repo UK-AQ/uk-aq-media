@@ -1,6 +1,6 @@
 import { ADMISSION_TABLE, admissionApprovalSql, admissionOpenSql } from './admission-state';
 import {
-  initialEditorialState, normaliseArticleAuthorForStorage, publisherAdmissionSql,
+  initialEditorialState, normaliseArticleAuthorForStorage, publisherAdmissionSql, syndicationDiscoveryKey,
   type AuthorRule, type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import { GLOBAL_ACTION_PLAN_SOURCE_KEY } from './global-action-plan';
@@ -154,9 +154,11 @@ export const ARTICLE_CONFLICT_UPDATE_SQL = `${UPDATE_DISCOVERY_TIMESTAMPS_SQL},
 export function persistArticle(db: D1Database, source: Source, article: DiscoveredArticle,
   matchedRules: AuthorRule[], approvalObservationKey: string | null,
   now: string, isNewIdentity: boolean, provider: 'gdelt' | 'publisher' = 'publisher',
-  releaseToken?: string): D1PreparedStatement {
+  releaseToken?: string, syndicationToken?: string): D1PreparedStatement {
   const editorial = initialEditorialState(source, publicationAuthorRule(matchedRules));
   const storedAuthor = normaliseArticleAuthorForStorage(article.author, article.publisher ?? source.name);
+  const discoveryKey = syndicationToken && isNewIdentity && editorial.status === 'pending' &&
+    source.publication_policy === 'manual' ? syndicationDiscoveryKey(syndicationToken, article.canonical_url_hash) : null;
   const possibleDuplicateCheck = isNewIdentity && editorial.status === 'approved';
   // Global Action Plan index observations leave previously stored metadata intact.
   const conflictUpdateSql = provider === 'gdelt' || source.source_key === GLOBAL_ACTION_PLAN_SOURCE_KEY
@@ -201,7 +203,7 @@ export function persistArticle(db: D1Database, source: Source, article: Discover
       source.review_level, editorial.approval_method, editorial.approval_author_rule_key,
       article.preview_url, source.image_policy, article.display_title, article.display_title_origin,
       article.preview_metadata_checked_at, editorial.status === 'approved' ? now : null,
-      approvalObservationKey, now, now, article.canonical_url_hash,
+      approvalObservationKey ?? discoveryKey, now, now, article.canonical_url_hash,
       ...(releaseToken ? [article.canonical_url_hash, releaseToken] : []));
 }
 

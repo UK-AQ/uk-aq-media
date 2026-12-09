@@ -5,7 +5,7 @@ import { wakeNewsEmailOutbox, ArticleStatus, bearerMatches, boundedLimit, HttpEr
   reconcileBlueskyPublications,
   FACEBOOK_PLACEHOLDERS, FACEBOOK_TEMPLATE_MAX_LENGTH,
   validateFacebookTemplate, requireThreadsEligibility, threadsEligibility,
-  loadSource, publisherAdmissionSql, reconcileHomepageLatestSixStatement, requirePublisherDomainAllowed,
+  articleRejectionSql, loadSource, publisherAdmissionSql, reconcileHomepageLatestSixStatement, requirePublisherDomainAllowed,
   type Status } from '@uk-aq-media/core';
 import {
   admissionDiagnostics, admissionApprovalSql, admissionOpenSql, articleAdmission, articleAdmissions,
@@ -19,6 +19,7 @@ import {
   applyGuardianImageRepairPlan, buildGuardianImageRepairPlan,
   requireCurrentGuardianImageRepairPlan,
 } from './guardian-image-bulk';
+import { applyAiDisplayTitleRepair, previewAiDisplayTitleRepair } from './display-title-repair';
 import { handleEditorialDashboard } from './editorial-dashboard';
 import { readNewsEmailDelivery } from './news-email-delivery';
 import { handleThreadsAdmin, wakeThreads } from './threads';
@@ -1362,6 +1363,14 @@ async function mutate(request: Request, env: MediaAdminEnv, id: number, action: 
   const threadsGuard = manualThreadsGuard(env, requestedThreads ? [id] : []);
   const now = new Date().toISOString();
   const placeholders = transition.from.map(() => '?').join(', ');
+  const statusAssignments = action === 'reject' ? articleRejectionSql('?') : `
+    status = ?, mutation_key = ?, revision = revision + 1, updated_at = ?,
+    approval_method = CASE WHEN ? IN ('approve', 'unhide') THEN 'manual' ELSE approval_method END,
+    approval_author_rule_key = CASE WHEN ? IN ('approve', 'unhide') THEN NULL ELSE approval_author_rule_key END,
+    approved_at = CASE WHEN ? IN ('approve', 'unhide') THEN ? ELSE approved_at END,
+    hidden_at = CASE WHEN ? = 'hide' THEN ? WHEN ? = 'unhide' THEN NULL ELSE hidden_at END`;
+  const statusBindings = action === 'reject' ? [eventKey, now, now]
+    : [transition.to, eventKey, now, action, action, action, now, action, now, action];
   // D1 batch is transactional. The durable full request identity owns the key;
   // every later statement is conditional on that exact identity.
   const statements = [db.prepare(`INSERT INTO media_admin_status_requests
@@ -1373,20 +1382,13 @@ async function mutate(request: Request, env: MediaAdminEnv, id: number, action: 
     ON CONFLICT(request_key) DO NOTHING`)
     .bind(key, id, action, Number(requestedBluesky), Number(requestedFacebook), Number(requestedThreads), now,
       id, ...transition.from, eventKey, ...threadsGuard.bindings),
-  db.prepare(`UPDATE media_articles SET status = ?, mutation_key = ?,
-    revision = revision + 1, updated_at = ?,
-    approval_method = CASE WHEN ? IN ('approve', 'unhide') THEN 'manual' ELSE approval_method END,
-    approval_author_rule_key = CASE WHEN ? IN ('approve', 'unhide') THEN NULL ELSE approval_author_rule_key END,
-    approved_at = CASE WHEN ? IN ('approve', 'unhide') THEN ? ELSE approved_at END,
-    rejected_at = CASE WHEN ? = 'reject' THEN ? ELSE rejected_at END,
-    hidden_at = CASE WHEN ? = 'hide' THEN ? WHEN ? = 'unhide' THEN NULL ELSE hidden_at END
+  db.prepare(`UPDATE media_articles SET ${statusAssignments}
     WHERE id = ? AND status IN (${placeholders})
       AND EXISTS (SELECT 1 FROM media_admin_status_requests
         WHERE request_key = ? AND article_id = ? AND action = ? AND post_to_bluesky = ?
           AND post_to_facebook = ? AND post_to_threads = ?)
       AND NOT EXISTS (SELECT 1 FROM media_article_events WHERE event_key = ?)
-    `).bind(transition.to, eventKey, now,
-      action, action, action, now, action, now, action, now, action, id,
+    `).bind(...statusBindings, id,
       ...transition.from, key, id, action, Number(requestedBluesky),
       Number(requestedFacebook), Number(requestedThreads), eventKey)];
   if (requestedBluesky && manualReason) {
@@ -1454,6 +1456,13 @@ export default {
       if (url.pathname === '/admin/news-email/delivery') return await readNewsEmailDelivery(request, url, env);
       // MEDIA_SYNC_TOKEN is reserved for future read-only sync routes; never accepted here.
       if (!await bearerMatches(request, env.UK_AQ_MEDIA_ADMIN_TOKEN)) return json({ error: 'unauthorized' }, 401);
+      if (url.pathname === '/admin/display-title-repair') {
+        if (request.method === 'GET') return await previewAiDisplayTitleRepair(env.MEDIA_DB, url);
+        if (request.method === 'PUT') {
+          return await applyAiDisplayTitleRepair(env.MEDIA_DB, await boundedJson(request));
+        }
+        return json({ error: 'method_not_allowed' }, 405);
+      }
       authenticated = true;
       const syndicationResponse = await handleSyndicationAdmin(request, url, env.MEDIA_DB);
       if (syndicationResponse) return syndicationResponse;

@@ -664,6 +664,16 @@ async function articleDetail(db: D1Database, id: number, env?: MediaAdminEnv): P
       publications: facebook.results } });
 }
 
+async function refreshArticleSyndication(db: D1Database, id: number): Promise<void> {
+  try {
+    const row = await db.prepare('SELECT canonical_url_hash FROM media_articles WHERE id = ?')
+      .bind(id).first<{ canonical_url_hash: string }>();
+    if (row) await indexSyndicationHashes(db, [row.canonical_url_hash]);
+  } catch {
+    console.warn(JSON.stringify({ event: 'syndication_metadata_refresh_failed', article_id: id }));
+  }
+}
+
 async function setArticleOriginalTitle(request: Request, db: D1Database, id: number): Promise<Response> {
   if (!Number.isSafeInteger(id)) throw new HttpError(400, 'invalid_article_id');
   const eventKey = `admin:original-title:${requireIdempotencyKey(request)}`;
@@ -694,7 +704,10 @@ async function setArticleOriginalTitle(request: Request, db: D1Database, id: num
       updated_at: event.created_at }, replayed, changed: true });
   };
   const replay = await readEvent();
-  if (replay) return eventResponse(replay, true);
+  if (replay) {
+    await refreshArticleSyndication(db, id);
+    return eventResponse(replay, true);
+  }
 
   const current = await db.prepare(`SELECT id, status, title, revision, updated_at
     FROM media_articles WHERE id = ?`).bind(id).first<{
@@ -728,6 +741,7 @@ async function setArticleOriginalTitle(request: Request, db: D1Database, id: num
   ]);
   const event = await readEvent();
   if (!event) throw new HttpError(409, 'article_revision_changed');
+  await refreshArticleSyndication(db, id);
   return eventResponse(event, updated?.meta.changes === 0);
 }
 
@@ -814,6 +828,7 @@ async function setArticlePublishedAt(request: Request, db: D1Database, id: numbe
         metadata.requested_published_at !== publishedAt) {
       throw new HttpError(409, 'idempotency_key_conflict');
     }
+    await refreshArticleSyndication(db, id);
     return json({ article: { id, status: replay.to_status, published_at: metadata.after,
       revision: replay.revision }, replayed: true, changed: true });
   }
@@ -847,6 +862,7 @@ async function setArticlePublishedAt(request: Request, db: D1Database, id: numbe
       article_id: number; to_status: string; revision: number;
     }>();
   if (!event || event.article_id !== id) throw new HttpError(409, 'article_changed');
+  await refreshArticleSyndication(db, id);
   await reconcileHomepageLatestSix(db);
   return json({ article: { id, status: event.to_status, published_at: publishedAt,
     revision: event.revision }, replayed: false, changed: true });
@@ -898,17 +914,65 @@ async function listArticles(db: D1Database, search: URLSearchParams): Promise<Re
   }
   const query = cleanText(search.get('q'), 200);
   if (query) {
-    const like = `%${query.replace(/[\\%_]/g, value => `\\${value}`)}%`;
-    where.push("(a.title LIKE ? ESCAPE '\\' COLLATE NOCASE OR a.display_title LIKE ? ESCAPE '\\' COLLATE NOCASE OR a.canonical_url LIKE ? ESCAPE '\\' COLLATE NOCASE OR a.author LIKE ? ESCAPE '\\' COLLATE NOCASE)");
-    binds.push(like, like, like, like);
+    where.push("(instr(lower(a.title), lower(?)) OR instr(lower(a.display_title), lower(?)) OR instr(lower(a.canonical_url), lower(?)) OR instr(lower(a.author), lower(?)))");
+    binds.push(query, query, query, query);
   }
+  const grouping = search.get('group_syndicated');
+  if (grouping !== null && !['0', '1'].includes(grouping)) {
+    throw new HttpError(400, 'invalid_syndication_grouping');
+  }
+  const grouped = grouping === '1';
+  if (grouped && (statuses.length !== 1 || statuses[0] !== 'pending')) {
+    throw new HttpError(400, 'syndication_grouping_requires_pending_only');
+  }
+  const memberGroup = search.get('syndication_group_id');
+  if (memberGroup !== null && (!/^[1-9]\d{0,14}$/.test(memberGroup) || grouped)) {
+    throw new HttpError(400, 'invalid_syndication_group');
+  }
+  if (memberGroup !== null) {
+    where.push('member.group_id = ?');
+    binds.push(Number(memberGroup));
+  }
+  const filter = where.length ? `WHERE ${where.join(' AND ')}` : '';
   const cursor = decodeCursor(search.get('cursor'));
-  if (cursor) {
-    const comparison = spec.direction === 'DESC' ? '<' : '>';
-    where.push(`(${spec.expression} ${comparison} ? OR (${spec.expression} = ? AND a.id ${comparison} ?))`);
-    binds.push(cursor[0], cursor[0], cursor[1]);
-  }
-  const sql = `SELECT a.id, a.source_key, a.canonical_url, a.title, a.display_title,
+  const comparison = spec.direction === 'DESC' ? '<' : '>';
+  const cursorExpression = grouped ? 'cursor_value' : spec.expression;
+  const seek = cursor ? `(${cursorExpression} ${comparison} ? OR
+    (${cursorExpression} = ? AND ${grouped ? 'id' : 'a.id'} ${comparison} ?))` : '';
+  if (cursor) binds.push(cursor[0], cursor[0], cursor[1]);
+  const groupedPage = grouped ? `WITH matched AS MATERIALIZED (
+    SELECT a.id, ${spec.expression} AS cursor_value,
+      CASE WHEN m.publisher_domain <> '' AND (
+        m.publisher_domain <> (SELECT peer.publisher_domain FROM media_syndication_metadata peer
+          WHERE peer.group_id = m.group_id AND peer.valid = 1 AND peer.publisher_domain > ''
+          ORDER BY peer.publisher_domain LIMIT 1)
+        OR m.publisher_domain <> (SELECT peer.publisher_domain FROM media_syndication_metadata peer
+          WHERE peer.group_id = m.group_id AND peer.valid = 1 ORDER BY peer.publisher_domain DESC LIMIT 1)
+      ) THEN m.group_id END AS group_id
+    FROM media_articles a
+    LEFT JOIN media_syndication_metadata m ON m.article_id = a.id AND m.valid = 1
+    ${filter}
+  ), ranked AS (
+    SELECT id, cursor_value, group_id,
+      row_number() OVER (PARTITION BY group_id, CASE WHEN group_id IS NULL THEN id END
+        ORDER BY cursor_value ${spec.direction}, id ${spec.direction}) AS rank,
+      count(*) OVER (PARTITION BY group_id, CASE WHEN group_id IS NULL THEN id END) AS matches
+    FROM matched
+  ), page AS MATERIALIZED (
+    SELECT id, group_id, matches FROM ranked WHERE rank = 1 ${seek ? `AND ${seek}` : ''}
+    ORDER BY cursor_value ${spec.direction}, id ${spec.direction} LIMIT ?
+  )` : '';
+  const membership = grouped ? `CASE WHEN page.group_id IS NOT NULL THEN (
+    SELECT json_object('id', page.group_id, 'matching', page.matches,
+      'total', count(*), 'pending', count(*) FILTER (WHERE m.status = 'pending'),
+      'approved', count(*) FILTER (WHERE m.status = 'approved'),
+      'rejected', count(*) FILTER (WHERE m.status = 'rejected'),
+      'hidden', count(*) FILTER (WHERE m.status = 'hidden'),
+      'different_reporting', coalesce(sum(m.different_reporting), 0))
+    FROM media_syndication_editorial_members m WHERE m.group_id = page.group_id
+  ) END AS syndication_group_json,` : memberGroup !== null
+    ? 'member.different_reporting AS syndication_different_reporting,' : '';
+  const sql = `${groupedPage} SELECT ${membership} a.id, a.source_key, a.canonical_url, a.title, a.display_title,
       a.display_title_origin, a.ai_title_suggestion, a.ai_title_suggestion_state,
       a.ai_title_model, a.ai_title_prompt_version, a.ai_title_generated_at,
       a.ai_title_decided_at, a.publisher, a.author,
@@ -951,20 +1015,24 @@ async function listArticles(db: D1Database, search: URLSearchParams): Promise<Re
       (SELECT status FROM media_threads_publications tp WHERE tp.article_id = a.id ORDER BY tp.id DESC LIMIT 1) AS threads_latest_status,
       (SELECT last_error_code FROM media_threads_publications tp WHERE tp.article_id = a.id ORDER BY tp.id DESC LIMIT 1) AS threads_latest_error_code,
       ${spec.expression} AS cursor_value
-    FROM media_articles a JOIN media_sources s ON s.source_key = a.source_key
+    FROM ${grouped ? 'page JOIN media_articles a ON a.id = page.id' : 'media_articles a'}
+    JOIN media_sources s ON s.source_key = a.source_key
+    ${memberGroup !== null ? 'JOIN media_syndication_editorial_members member ON member.article_id = a.id' : ''}
     LEFT JOIN media_article_possible_duplicates possible_duplicate
       ON possible_duplicate.article_id = a.id
     LEFT JOIN media_publisher_admission_deferrals d
       ON d.canonical_url_hash = a.canonical_url_hash AND d.released_at IS NULL
     LEFT JOIN media_article_local_images li ON li.article_id = a.id
-    ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-    ORDER BY ${spec.expression} ${spec.direction}, a.id ${spec.direction} LIMIT ?`;
+    ${grouped ? '' : [filter, seek ? `${filter ? 'AND' : 'WHERE'} ${seek}` : ''].join(' ')}
+    ORDER BY ${spec.expression} ${spec.direction}, a.id ${spec.direction} ${grouped ? '' : 'LIMIT ?'}`;
   const { results } = await db.prepare(sql).bind(...binds, limit + 1).all<Record<string, unknown>>();
   const hasMore = results.length > limit;
   const rows: Array<Record<string, unknown>> = results.slice(0, limit).map(row => {
     const { local_image_source_url: localSourceUrl,
-      local_image_content_sha256: localContentSha256, admission_hold_json: admissionHold, ...publicRow } = row;
+      local_image_content_sha256: localContentSha256, admission_hold_json: admissionHold,
+      syndication_group_json: groupJson, ...publicRow } = row;
     return { ...publicRow,
+      ...(grouped ? { syndication_group: typeof groupJson === 'string' ? JSON.parse(groupJson) : null } : {}),
       can_approve: Boolean(row.can_approve),
       admission_hold: typeof admissionHold === 'string'
         ? admissionDetails(JSON.parse(admissionHold) as Parameters<typeof admissionDetails>[0]) : null,
@@ -1254,6 +1322,7 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
     await requirePublisherDomainAllowed(db, identity.canonicalUrl);
     throw new HttpError(500, 'manual_article_create_failed');
   }
+  await refreshArticleSyndication(db, created.id);
   await reconcileHomepageLatestSix(db);
   return articleDetail(db, created.id);
 }
