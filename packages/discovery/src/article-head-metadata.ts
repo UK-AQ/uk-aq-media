@@ -5,7 +5,14 @@ import {
 } from '@uk-aq-media/core';
 import { ScanError } from './rss';
 import { parse, serializeOuter, type DefaultTreeAdapterTypes } from 'parse5';
-import { extractArticleVisiblePreviewImage, fetchArticleVisiblePreviewImage } from './article-visible-image';
+import {
+  excludedVisibleImageRegion, extractArticleVisiblePreviewImage, fetchArticleVisiblePreviewImage,
+} from './article-visible-image';
+import {
+  articleAccessGate, articleRegionMarker, hasConsentUiMarker, hasHiddenArticleAttribute, hasUnrelatedMetadataMarker,
+  hasVisuallyHiddenClass, isArticleChrome, isArticleChromeTag, isHiddenArticleElement, isMainLandmark,
+  isNonRenderedMarkupTag, isSectioningChromeTag, regionMarkerPattern,
+} from './article-region';
 import { extractDsawspArticlePreviewImage, fetchDsawspArticlePreviewImage } from './dsawsp';
 import { extractFamiliesForCleanAirPublishedDate } from './families-for-clean-air-date';
 import { fetchPublisherArticleMetadata, type PublisherArticleMetadataTarget } from './article-metadata-fetch';
@@ -270,7 +277,6 @@ function structuredArticleMetadata(recordsWithUrls: ArticleRecord[], finalUrl: s
 }
 
 type MarkedElement = DefaultTreeAdapterTypes.Element;
-const metadataExcluded = /(?:^|[\s_-])(?:related|recommend(?:ed|ations)?|sidebar|promo|teaser|breadcrumb|site-nav)(?:$|[\s_-])/i;
 const articleBodyProperty = /(?:^|\s)articlebody(?:\s|$)/i;
 
 function markedArticleMetadata(document: DefaultTreeAdapterTypes.Document,
@@ -288,9 +294,10 @@ function markedArticleMetadata(document: DefaultTreeAdapterTypes.Document,
     if (!('tagName' in node)) continue;
     const attrs = new Map(node.attrs.map(attr => [attr.name, attr.value]));
     const tag = node.tagName;
-    if (['aside', 'footer', 'nav', 'template', 'script', 'style'].includes(tag) ||
-        attrs.has('hidden') || attrs.get('aria-hidden') === 'true' ||
-        metadataExcluded.test([attrs.get('class'), attrs.get('id')].join(' '))) continue;
+    if (isSectioningChromeTag(tag) || isNonRenderedMarkupTag(tag) ||
+        hasHiddenArticleAttribute(attrs.get('hidden'), attrs.get('aria-hidden')) ||
+        hasVisuallyHiddenClass(attrs.get('class')) ||
+        hasUnrelatedMetadataMarker([attrs.get('class'), attrs.get('id')].join(' '))) continue;
     let scope = entry.scope;
     const articleScope = articleType.test(attrs.get('itemtype') ?? '') || tag === 'article' || node === primaryLandmark;
     if (articleScope) {
@@ -362,19 +369,32 @@ function markedArticleMetadata(document: DefaultTreeAdapterTypes.Document,
   };
 }
 
-const accessExcluded = /(?:^|[\s_-])(?:abstract|excerpt|cookie|consent|newsletter|social|share|comments?|modal|sr-only|visually-hidden)(?:$|[\s_-])/i;
-const accessGate = /(?:^|[\s_-])(?:paywall|post-password-form|access-gate|challenge-form|challenge-platform)(?:$|[\s_-])/i;
+const NON_PUBLIC_EVIDENCE_MARKER = regionMarkerPattern('abstract|excerpt|newsletter|social|share|comments?|modal');
+// Also recognise the existing compound ID/class hints that prune the gate scan.
+const PRUNED_HIDDEN_MARKER = regionMarkerPattern('sr-only|visually-hidden');
+const NON_EVIDENCE_CONTROLS = new Set(['form', 'button', 'label', 'details']);
 const softErrorHeadline = /^(?:404\b|(?:page |article )?not found\b|(?:this |the )?(?:page|article)\b.{0,64}\b(?:not found|no longer available)\b|access denied\b|just a moment\b|attention required\b)/i;
 
 function pageMarker(element: MarkedElement): string {
-  return [attribute(element, 'id'), attribute(element, 'class')].join(' ');
+  return articleRegionMarker(element.tagName, attribute(element, 'id'), attribute(element, 'class'));
 }
 
-function visibleForAdmission(element: MarkedElement): boolean {
-  return !['aside', 'footer', 'nav', 'template', 'script', 'style', 'noscript', 'dialog'].includes(element.tagName) &&
-    !['hidden', 'inert'].some(key => attribute(element, key) !== undefined) &&
-    attribute(element, 'aria-hidden')?.toLowerCase() !== 'true' &&
-    !/(?:^|;)\s*(?:display\s*:\s*none\b|visibility\s*:\s*hidden\b)/i.test(attribute(element, 'style') ?? '');
+function isPublicTraversalBoundary(element: MarkedElement): boolean {
+  // Keep the native chrome and non-rendered boundaries of the existing gate scan.
+  return isArticleChromeTag(element.tagName) || isNonRenderedMarkupTag(element.tagName) ||
+    element.tagName === 'noscript' || isHiddenArticleElement(name => attribute(element, name));
+}
+
+function hasNonPublicEvidenceMarker(marker: string): boolean {
+  return hasUnrelatedMetadataMarker(marker) || hasConsentUiMarker(marker) || NON_PUBLIC_EVIDENCE_MARKER.test(marker);
+}
+
+function excludedPublicText(element: MarkedElement): boolean {
+  if (isPublicTraversalBoundary(element) || NON_EVIDENCE_CONTROLS.has(element.tagName)) return true;
+  const marker = pageMarker(element);
+  return PRUNED_HIDDEN_MARKER.test(marker) || hasNonPublicEvidenceMarker(marker) ||
+    hasVisuallyHiddenClass(attribute(element, 'class')) ||
+    isArticleChrome(element.tagName, attribute(element, 'role'), marker);
 }
 
 function publicArticleEvidence(document: DefaultTreeAdapterTypes.Document, marked: NativeMetadata,
@@ -383,20 +403,40 @@ function publicArticleEvidence(document: DefaultTreeAdapterTypes.Document, marke
   if (!identity.unscoped || marked.rejectedScope || !(identity.declared || identity.structured || marked.declaredScope) ||
       head.privateContent) return null;
   const landmarks: MarkedElement[] = [];
-  const page = document.childNodes.filter((node): node is MarkedElement => 'tagName' in node);
+  const page: Array<{ element: MarkedElement; excludedAncestor: boolean;
+    gateSearch: 'standard' | 'visually-hidden' | 'explicit-only' }> = document.childNodes
+    .filter((node): node is MarkedElement => 'tagName' in node)
+    .map(element => ({ element, excludedAncestor: false, gateSearch: 'standard' }));
   let visibleArticleScope = false;
   let body: MarkedElement | undefined;
   while (page.length) {
-    const element = page.pop()!;
-    if (!visibleForAdmission(element)) continue;
+    const { element, excludedAncestor, gateSearch } = page.pop()!;
+    if (isPublicTraversalBoundary(element)) continue;
     const marker = pageMarker(element);
-    if (accessGate.test(marker) || element.tagName === 'input' &&
+    const prunedHiddenMarker = PRUNED_HIDDEN_MARKER.test(marker);
+    const visuallyHidden = hasVisuallyHiddenClass(attribute(element, 'class'));
+    const explicitGatesOnly = gateSearch === 'explicit-only';
+    if (explicitGatesOnly && (prunedHiddenMarker || visuallyHidden)) continue;
+    if (articleAccessGate.test(marker) || !explicitGatesOnly && element.tagName === 'input' &&
         attribute(element, 'type')?.toLowerCase() === 'password') return null;
-    if (metadataExcluded.test(marker) || accessExcluded.test(marker)) continue;
-    if (element === marked.imageScope) visibleArticleScope = true;
-    if (element.tagName === 'body') body = element;
-    if (element.tagName === 'main' || attribute(element, 'role') === 'main') landmarks.push(element);
-    page.push(...elementChildren(element));
+    if (prunedHiddenMarker) continue;
+    const excludedByMarker = hasNonPublicEvidenceMarker(marker);
+    // Preserve gate checks already reached through visually hidden utility markup.
+    // Newly traversed branches are limited to explicit markers in visible regions.
+    if (excludedByMarker && (visuallyHidden || gateSearch === 'visually-hidden')) continue;
+    const excluded = excludedAncestor || excludedByMarker || visuallyHidden ||
+      isArticleChrome(element.tagName, attribute(element, 'role'), marker);
+    if (!excluded) {
+      if (element === marked.imageScope) visibleArticleScope = true;
+      if (element.tagName === 'body') body = element;
+      if (isMainLandmark(element.tagName, attribute(element, 'role'))) landmarks.push(element);
+    }
+    // In previously skipped branches inspect explicit markers, without extending
+    // the standalone password-input check to unrelated page UI.
+    const childGateSearch = excludedByMarker ? 'explicit-only' : visuallyHidden ? 'visually-hidden' : gateSearch;
+    for (const child of elementChildren(element)) {
+      page.push({ element: child, excludedAncestor: excluded, gateSearch: childGateSearch });
+    }
   }
   const scope = visibleArticleScope ? marked.imageScope : !marked.hasArticleScope && landmarks.length === 1
     ? landmarks[0] : !marked.hasArticleScope && !landmarks.length && labourHomeHeadline ? body : undefined;
@@ -411,9 +451,7 @@ function publicArticleEvidence(document: DefaultTreeAdapterTypes.Document, marke
   const elements = [{ element: scope, allowParagraph: true, explicitBody: false }];
   while (elements.length) {
     const { element, allowParagraph, explicitBody } = elements.pop()!;
-    const marker = pageMarker(element);
-    if (!visibleForAdmission(element) || metadataExcluded.test(marker) || accessExcluded.test(marker) ||
-        ['form', 'button', 'label', 'details'].includes(element.tagName) ||
+    if (excludedPublicText(element) ||
         element !== scope && scope.tagName === 'article' && element.tagName === 'article') continue;
     if (element.tagName === 'h1') headings.push(element);
     const inBody = explicitBody || articleBodyProperty.test(attribute(element, 'itemprop') ?? '') ||
@@ -431,7 +469,7 @@ function publicArticleEvidence(document: DefaultTreeAdapterTypes.Document, marke
           for (const character of part.value) {
             if (/\p{L}/u.test(character) && ++letters >= 40) break;
           }
-        } else if ('tagName' in part && visibleForAdmission(part) && !accessExcluded.test(pageMarker(part))) {
+        } else if ('tagName' in part && !excludedPublicText(part)) {
           parts.push(...part.childNodes);
         }
       }
@@ -441,14 +479,18 @@ function publicArticleEvidence(document: DefaultTreeAdapterTypes.Document, marke
       elements.push({ element: child, allowParagraph: inContent, explicitBody: inBody });
     }
   }
-  const headline = headings.length === 1 ? text(markedText(headings[0]!)) : null;
+  const heading = headings.length === 1 ? headings[0] : undefined;
+  // Filtering positive evidence must preserve the existing protected-headline check.
+  if (!hasContent || !heading || protectedHeadline(text(markedText(heading)))) return null;
+  const headline = text(markedText(heading, false, excludedPublicText));
   // Only current, identity-linked publisher evidence can corroborate this heading.
-  return hasContent && headline && !protectedHeadline(headline) && (labourHomeHeadline ? headline === labourHomeHeadline
+  return headline && !protectedHeadline(headline) && (labourHomeHeadline ? headline === labourHomeHeadline
     : titles.some(title => title && (title === headline || normalisePublisherHeadline(title, head.publisher, headline) === headline)))
     ? { headline, scope } : null;
 }
 
-function markedText(element: MarkedElement, preferMarkedName = false): string {
+function markedText(element: MarkedElement, preferMarkedName = false,
+  excludeChild?: (element: MarkedElement) => boolean): string {
   // Collect text only inside selected metadata elements. An author microdata
   // object may include affiliations and links, so prefer its explicit name.
   const stack = element.childNodes.map(node => ({ node, name: !preferMarkedName })).reverse();
@@ -456,7 +498,7 @@ function markedText(element: MarkedElement, preferMarkedName = false): string {
   while (stack.length > 0 && value.length < 1000) {
     const { node, name } = stack.pop()!;
     if (name && node.nodeName === '#text' && 'value' in node) value += node.value;
-    else if ('tagName' in node && !['template', 'script', 'style'].includes(node.tagName)) {
+    else if ('tagName' in node && !isNonRenderedMarkupTag(node.tagName) && !excludeChild?.(node)) {
       const nameField = node.attrs.some(attr =>
         attr.name === 'itemprop' && attr.value.toLowerCase().split(/\s+/).includes('name'));
       const content = nameField ? node.attrs.find(attr => attr.name === 'content')?.value : undefined;
@@ -489,7 +531,7 @@ function emptyHeaderSpacer(element: MarkedElement): boolean {
   const classes = attribute(element, 'class') ?? '';
   return (element.tagName === 'div' || element.tagName === 'span') &&
     Boolean(location?.endTag && location.endOffset - location.startOffset <= MAX_HEADER_FIELD_LENGTH) &&
-    HEADER_SPACING_CLASS.test(classes) && !metadataExcluded.test(classes) && !/(?:^|\s)w-dyn-/i.test(classes) &&
+    HEADER_SPACING_CLASS.test(classes) && !hasUnrelatedMetadataMarker(classes) && !/(?:^|\s)w-dyn-/i.test(classes) &&
     element.attrs.every(({ name, value }) => name === 'class' ||
       name === 'aria-hidden' && value === 'true' || name === 'role' && ['none', 'presentation'].includes(value)) &&
     element.childNodes.every(node => node.nodeName === '#comment' ||
@@ -530,9 +572,9 @@ function webflowMarkers(htmlHead: string): boolean {
 function headerFieldText(element: MarkedElement): string | null {
   const location = element.sourceCodeLocation;
   if (!location?.endTag || location.endOffset - location.startOffset > MAX_HEADER_FIELD_LENGTH ||
-      !HEADER_TEXT_TAGS.has(element.tagName) || attribute(element, 'hidden') !== undefined ||
-      attribute(element, 'aria-hidden') === 'true' ||
-      metadataExcluded.test(attribute(element, 'class') ?? '') ||
+      !HEADER_TEXT_TAGS.has(element.tagName) ||
+      hasHiddenArticleAttribute(attribute(element, 'hidden'), attribute(element, 'aria-hidden')) ||
+      hasUnrelatedMetadataMarker(attribute(element, 'class') ?? '') ||
       elementChildren(element).some(child => headerFieldText(child) === null)) return null;
   return normaliseMetadataText(markedText(element));
 }
@@ -842,6 +884,11 @@ function visiblePublisherImage(html: string, url: string, source: Pick<Source,
   inspected: Pick<ReturnType<typeof extractMarkedPublisherMetadata>, 'imageScope' | 'hasArticleScope' | 'unscopedImages'>) {
   if (!inspected.unscopedImages) return null;
   if (inspected.imageScope) {
+    // Serializing the scope drops its ancestors. Apply their exclusions first.
+    for (let parent = inspected.imageScope.parentNode; parent && 'tagName' in parent; parent = parent.parentNode) {
+      const element = parent;
+      if (excludedVisibleImageRegion(element.tagName, name => attribute(element, name))) return null;
+    }
     return extractArticleVisiblePreviewImage(`<article>${serializeOuter(inspected.imageScope)}</article>`,
       url, source, false, false);
   }

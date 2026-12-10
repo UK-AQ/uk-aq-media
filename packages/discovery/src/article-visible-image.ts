@@ -2,23 +2,28 @@ import {
   permitsImageMetadata, publisherHttpsUrl, remotePreviewUrl, type Source,
 } from '@uk-aq-media/core';
 import { ScanError } from './rss';
+import {
+  articleAccessGate, articleRegionMarker, hasFooterLayoutClass, hasVisuallyHiddenClass,
+  isArticleChrome, isHiddenArticleElement, isMainLandmark, isNonRenderedMarkupTag,
+  regionMarkerPattern, type ArticleAttribute,
+} from './article-region';
 
 const MAX_BYTES = 1024 * 1024;
 const TIMEOUT_MS = 15_000;
 const MAX_REDIRECTS = 3;
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
-const EXCLUDED_TAGS = new Set(['aside', 'footer', 'header', 'nav']);
-const EXCLUDED_HINT = /(?:^|[\s_-])(ad|ads|advert|advertisement|author|avatar|badge|brand|cookie|footer|headshot|icon|logo|menu|nav|profile|promo|recommend|related|share|sidebar|social|sponsor|sprite|tracking|widget)(?:$|[\s_-])/i;
+const EXCLUDED_IMAGE_HINT = regionMarkerPattern(
+  'author|avatar|badge|brand|headshot|icon|logo|profile|promo|share|social|sponsor|sprite|tracking|widget');
 const EXCLUDED_IMAGE_URL_HINT =
   /(?:^|[\/_-])(avatar|badge|brand|cookie|favicon|icon|logo|profile|share|social|sprite|tracking)(?:[\/_-]|\.|$)/i;
 const IMAGE_FILE = /\.(?:avif|gif|jpe?g|png|webp)(?:[?#]|$)/i;
 
 type PreviewSource = Pick<Source, 'source_key' | 'canonical_domain' | 'image_policy'>;
-type Element = { tag: string; semantic: boolean; excluded: boolean };
+type Element = { tag: string; semantic: boolean; excluded: boolean; needsLandmark: boolean };
 
 function attributes(tag: string): Map<string, string> {
   const result = new Map<string, string>();
-  for (const match of tag.matchAll(/([^\s=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>\x60]+))/g)) {
+  for (const match of tag.matchAll(/([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>\x60]+)))?/g)) {
     if (match[1]) result.set(match[1].toLowerCase(), match[2] ?? match[3] ?? match[4] ?? '');
   }
   return result;
@@ -107,6 +112,16 @@ function tinyImage(attrs: Map<string, string>): boolean {
   return Boolean((width && width <= 64) || (height && height <= 64));
 }
 
+export function excludedVisibleImageRegion(tag: string, attribute: ArticleAttribute): boolean {
+  const classes = attribute('class');
+  const marker = articleRegionMarker(tag, attribute('id'), classes);
+  const role = attribute('role');
+  const hints = [marker, role, attribute('alt'), attribute('title')].join(' ');
+  return tag === 'header' || tag === 'noscript' || isNonRenderedMarkupTag(tag) ||
+    isArticleChrome(tag, role, hints) || EXCLUDED_IMAGE_HINT.test(hints) ||
+    articleAccessGate.test(marker) || isHiddenArticleElement(attribute) || hasVisuallyHiddenClass(classes);
+}
+
 function contentImage(html: string, articleUrl: string, source: PreviewSource,
   semanticOnly: boolean): string | null {
   const stack: Element[] = [];
@@ -119,18 +134,16 @@ function contentImage(html: string, articleUrl: string, source: PreviewSource,
       continue;
     }
 
-    const attrs = attributes(token);
-    const hint = [
-      attrs.get('id'), attrs.get('class'), attrs.get('role'), attrs.get('alt'), attrs.get('title'),
-    ].filter(Boolean).join(' ');
-    const parentSemantic = stack.some(element => element.semantic);
-    const parentExcluded = stack.some(element => element.excluded);
-    const semantic = parentSemantic || tag === 'article' || tag === 'main' ||
-      attrs.get('role')?.toLowerCase() === 'main';
-    const excluded = parentExcluded || EXCLUDED_TAGS.has(tag) || EXCLUDED_HINT.test(hint) ||
-      /^(?:banner|complementary|contentinfo|navigation)$/.test(attrs.get('role')?.toLowerCase() ?? '');
+    const attrs = attributes(token.slice(tag.length + 1, -1));
+    const parent = stack.at(-1);
+    const image = tag === 'img' || tag === 'source';
+    const landmark = tag === 'article' || !image && isMainLandmark(tag, attrs.get('role')?.toLowerCase());
+    const semantic = landmark || Boolean(parent?.semantic);
+    const excluded = Boolean(parent?.excluded) || excludedVisibleImageRegion(tag, name => attrs.get(name));
+    // Layout wrappers can also contain page chrome. Require a landmark inside the wrapper.
+    const needsLandmark = !landmark && (Boolean(parent?.needsLandmark) || hasFooterLayoutClass(attrs.get('class')));
 
-    if ((tag === 'img' || tag === 'source') && !excluded && !tinyImage(attrs) &&
+    if (image && !excluded && !needsLandmark && !tinyImage(attrs) &&
         (!semanticOnly || semantic)) {
       for (const raw of imageCandidates(attrs, tag)) {
         const accepted = permitted(raw, articleUrl, source);
@@ -140,7 +153,7 @@ function contentImage(html: string, articleUrl: string, source: PreviewSource,
 
     const selfClosing = /\/\s*>$/.test(token);
     if (!selfClosing && !['img', 'meta', 'link', 'br', 'hr', 'input', 'source'].includes(tag)) {
-      stack.push({ tag, semantic, excluded });
+      stack.push({ tag, semantic, excluded, needsLandmark });
     }
   }
   return null;
