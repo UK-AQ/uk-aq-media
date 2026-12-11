@@ -684,9 +684,29 @@ export type ArticleHeadMetadata = {
 
 type HeadInspection = { metadata: ArticleHeadMetadata; identity: ResponseIdentity };
 
+// Only actual document boundaries count. Inline scripts can contain literal
+// HTML strings (including head/body tags); they are not page delimiters.
+function documentBoundaries(html: string): { headEnd?: number; bodyStart?: number; bodyClosed?: boolean } {
+  if (!/<\/head\s*>|<body\b|<\/body\s*>/i.test(html)) return {};
+  const document = parse(html, { sourceCodeLocationInfo: true });
+  const root = document.childNodes.find((node): node is MarkedElement =>
+    'tagName' in node && node.tagName === 'html');
+  if (!root) return {};
+  const children = elementChildren(root);
+  const head = children.find(element => element.tagName === 'head')?.sourceCodeLocation;
+  const body = children.find(element => element.tagName === 'body')?.sourceCodeLocation;
+  return { headEnd: head?.endTag?.startOffset, bodyStart: body?.startTag?.startOffset,
+    bodyClosed: Boolean(body?.endTag) };
+}
+
+function headMetadataPrefix(html: string): string {
+  const { headEnd, bodyStart } = documentBoundaries(html);
+  return html.slice(0, Math.min(headEnd ?? html.length, bodyStart ?? html.length));
+}
+
 function inspectArticleHead(html: string, finalUrl?: string, article?: ArticleIdentity,
   markedConflict = false, admissionDates = false): HeadInspection {
-  const htmlHead = html.replace(/<!--(?:[\s\S]*?-->|[\s\S]*$)/g, '').split(/<\/head\s*>|<body\b/i, 1)[0] ?? '';
+  const htmlHead = headMetadataPrefix(html).replace(/<!--(?:[\s\S]*?-->|[\s\S]*$)/g, '');
   const markup = htmlHead.replace(/<(script|style|template|noscript)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '');
   const metadata = new Map<string, string | null>();
   const ogUrls: unknown[] = [];
@@ -812,7 +832,7 @@ function extractMarkedPublisherMetadata(html: string, url: string, inspection: H
   const { metadata, identity } = inspection;
   const titles = [metadata.explicitHeadline, metadata.ogTitle, metadata.htmlTitle, expectedTitle]
     .filter((title): title is string => Boolean(title));
-  const webflow = webflowMarkers(html.split(/<\/head\s*>/i, 1)[0] ?? '');
+  const webflow = webflowMarkers(headMetadataPrefix(html));
   const document = parse(html, { sourceCodeLocationInfo: webflow || verifyAccess });
   const headings: MarkedElement[] = [];
   const marked = markedArticleMetadata(document, titles, headings, identity, admissionDates);
@@ -908,7 +928,7 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
   let webflow = false;
   let earlyPrefixAt = 32 * 1024;
   let checkedDocumentEnd = false;
-  const accessProbeComplete = () => bytes >= 32 * 1024 || /<\/body\s*>/i.test(html);
+  const accessProbeComplete = (bodyClosed?: boolean) => bytes >= 32 * 1024 || bodyClosed;
   const finish = (head: HeadInspection, prefix = '', partialFailure = false, requireClosedScope = partialFailure,
     requireClosedDocument = false) => {
     const inspected = prefix
@@ -951,16 +971,17 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
       const portion = value.subarray(0, MAX_HEAD_BYTES - bytes);
       bytes += portion.byteLength;
       html += decoder.decode(portion, { stream: true });
+      const boundaries = !head || options && !options.verifyAccess ? documentBoundaries(html) : {};
       if (!head) {
-        const closingHead = /<\/head\s*>/i.exec(html);
-        const body = /<body\b/i.exec(html);
-        const headOnly = body ? html.slice(0, body.index) : html;
-        if (closingHead && (!body || closingHead.index < body.index)) {
-          const htmlHead = html.slice(0, closingHead.index);
+        const { headEnd, bodyStart } = boundaries;
+        const body = bodyStart !== undefined;
+        const headOnly = body ? html.slice(0, bodyStart) : html;
+        if (headEnd !== undefined && (bodyStart === undefined || headEnd < bodyStart)) {
+          const htmlHead = html.slice(0, headEnd);
           head = inspectArticleHead(htmlHead, url, identity, false, options?.admissionDates);
           const fields = head.metadata;
           webflow = Boolean(options && webflowMarkers(htmlHead));
-          if (fields.restriction === 3 || !options || !options.verifyAccess && accessProbeComplete() &&
+          if (fields.restriction === 3 || !options || !options.verifyAccess && accessProbeComplete(boundaries.bodyClosed) &&
               (!options.needAuthor || fields.author) && (!options.needDate || fields.publishedAt) &&
               (!options.needHeadline || !webflow && fields.explicitHeadline) &&
               (!options.needImage || previewImageFromPublisherMetadata(fields, url, source))) return finish(head, html);
@@ -986,11 +1007,11 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
         const result = finish(head, html, false, true, true);
         if (result.metadata.publicArticle) return result;
       }
-      if (head && options && !options.verifyAccess && (/<\/body\s*>/i.test(html) ||
+      if (head && options && !options.verifyAccess && (boundaries.bodyClosed ||
           !(webflow && options.needHeadline) && bytes >= earlyPrefixAt && bytes < MAX_HEAD_BYTES)) {
         earlyPrefixAt = bytes + 64 * 1024;
         const result = finish(head, html);
-        if (result.metadata.restriction === 3 || /<\/body\s*>/i.test(html) ||
+        if (result.metadata.restriction === 3 || boundaries.bodyClosed ||
             (!options.needAuthor || result.metadata.author) && (!options.needDate || result.metadata.publishedAt) &&
             (!options.needHeadline || result.metadata.explicitHeadline) &&
             (!options.needImage || result.visibleImage || previewImageFromPublisherMetadata(result.metadata, url, source))) return result;

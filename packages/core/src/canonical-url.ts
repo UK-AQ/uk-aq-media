@@ -100,6 +100,7 @@ const publisherDomainPreviewImageHostnames: Readonly<Record<string, readonly str
   'bbc.co.uk': ['ichef.bbci.co.uk'],
   'bbc.com': ['ichef.bbci.co.uk'],
   'cleanairfund.org': ['s40026.pcdn.co'],
+  'opb.org': ['opb-opb-prod.cdn.arcpublishing.com'],
 };
 
 const webflowPreviewDirectories: Readonly<Record<string, string>> = {
