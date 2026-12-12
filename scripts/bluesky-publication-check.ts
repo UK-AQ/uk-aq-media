@@ -952,6 +952,8 @@ async function checkThumbnailWaitingCorrection(): Promise<void> {
   // Runtime homepage reconciliation also uses the additive syndication schema.
   sqlite.exec(readFileSync('migrations/0059_cross_publisher_syndication_review.sql', 'utf8'));
   sqlite.exec(readFileSync('migrations/0074_bluesky_claim_recovery.sql', 'utf8'));
+  sqlite.exec(readFileSync('migrations/0069_publisher_metadata_work.sql', 'utf8'));
+  sqlite.exec(readFileSync('migrations/0076_shared_publisher_image_metadata.sql', 'utf8'));
 
   insertStatusFixture(sqlite, 603, 'approved', false, 'trusted_source_auto');
   insertStatusFixture(sqlite, 604, 'approved', true, 'trusted_source_auto');
@@ -1327,7 +1329,9 @@ try {
   globalThis.fetch = async (input, init) => {
     const url = new URL(String(input));
     switch (url.pathname) {
-      case '/image-1.jpg': return new Response(new Uint8Array([1]), { headers: { 'Content-Type': 'image/jpeg' } });
+      case '/image-1.jpg': return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), {
+        headers: { 'Content-Type': 'image/jpeg' },
+      });
       case '/article-1': return new Response(null, { status: 404 });
       case '/xrpc/com.atproto.server.createSession':
         return Response.json({ accessJwt: 'fixture-jwt', did: 'did:plc:fixture', handle: 'ukaq.co.uk' });

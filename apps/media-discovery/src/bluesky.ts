@@ -2,7 +2,7 @@ import {
   BLUESKY_HANDLE, BLUESKY_POSTING_STALE_MS, BLUESKY_RECONCILIATION_REQUIRED, BLUESKY_THUMBNAIL_BYTES,
   BLUESKY_UNCONFIRMED_DISPATCH_SQL, MAX_LOCAL_IMAGE_BYTES,
   deterministicTid, fetchRemotePreviewImage,
-  isBlueskyWakeup, readBoundedImageResponse, remotePreviewUrl, renderBlueskyPost,
+  isBlueskyWakeup, readBoundedImageResponse, storedRemotePreviewUrl, detectedImageType, renderBlueskyPost,
   reconcileHomepageLatestSix, storeLocalImage, validateLocalImageBytes,
   reconcileBlueskyPublications, scheduleBlueskyWake, claimBlueskyWake, completeBlueskyWake,
   renewBlueskyWake,
@@ -21,6 +21,7 @@ type Article = { canonical_url: string; original_url: string; title: string;
   publisher: string; og_image_url: string | null; image_policy: string; source_key: string;
   canonical_domain: string; source_image_policy: Source['image_policy']; social_handle: string | null;
   social_did: string | null; id: number; revision: number;
+  image_platform_provenance?: string | null;
   local_image_object_key: string | null; local_image_source_url: string | null;
   local_image_content_type: string | null };
 
@@ -247,7 +248,7 @@ export async function loadThumbnail(env: MediaDiscoveryEnv,
   const localCopy = article.image_policy === 'local_copy_permitted' &&
     article.source_image_policy === 'local_copy_permitted';
   if (!remotePreview && !localCopy) throw new PublicationError('thumbnail_missing');
-  if (!remotePreviewUrl(article.og_image_url, article)) throw new PublicationError('thumbnail_invalid');
+  if (!storedRemotePreviewUrl(article)) throw new PublicationError('thumbnail_invalid');
   if (localCopy && article.local_image_object_key &&
       article.local_image_source_url === article.og_image_url && article.local_image_content_type) {
     log?.('thumbnail_retrieval', { source: 'storage' });
@@ -274,6 +275,7 @@ export async function loadThumbnail(env: MediaDiscoveryEnv,
     const diagnostic = thumbnailFetchDiagnostic(fetched.failure,
       fetched.response && !fetched.response.ok ? fetched.response.status : null);
     if (diagnostic) {
+      if (fetched.failure === 'redirect') log?.('thumbnail_redirect_rejected', { reason: fetched.reason ?? 'redirect_rejected' });
       await fetched.response?.body?.cancel();
       throw new PublicationError(diagnostic.code, diagnostic.transient);
     }
@@ -285,7 +287,7 @@ export async function loadThumbnail(env: MediaDiscoveryEnv,
         throw new PublicationError('thumbnail_invalid');
       }
       const bytes = await boundedBytes(fetched.response, MAX_LOCAL_IMAGE_BYTES);
-      if (!bytes.byteLength) throw new PublicationError('thumbnail_invalid');
+      if (detectedImageType(new Uint8Array(bytes)) !== type) throw new PublicationError('thumbnail_invalid');
       return prepareBlueskyThumbnail(env, { bytes, type }, log);
     }
     let validated;
@@ -559,7 +561,7 @@ export async function consumeBluesky(message: Message<unknown>, env: MediaDiscov
   let wakeSettings = settings;
   try {
     const article = await env.MEDIA_DB.prepare(`SELECT a.id, a.revision, a.canonical_url, a.original_url, a.title,
-      a.publisher, a.og_image_url, a.image_policy, a.source_key, s.canonical_domain,
+      a.publisher, a.og_image_url, a.image_platform_provenance, a.image_policy, a.source_key, s.canonical_domain,
       s.image_policy AS source_image_policy, social.handle AS social_handle,
       social.account_did AS social_did, li.object_key AS local_image_object_key,
       li.source_image_url AS local_image_source_url,

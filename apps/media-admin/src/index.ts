@@ -1480,6 +1480,7 @@ export default {
         // Editorial metadata corrections do not wake the social publication outbox.
         return !url.pathname.startsWith('/admin/source-domain-blocks') &&
           !url.pathname.endsWith('/original-title') && !url.pathname.endsWith('/metadata/apply') &&
+          url.pathname !== '/admin/articles/metadata-repair' &&
           ['PUT', 'DELETE'].includes(request.method)
           ? afterImageMutation(editorialResponse, env) : editorialResponse;
       }

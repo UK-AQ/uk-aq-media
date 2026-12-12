@@ -4,10 +4,10 @@ import {
   PublicationPolicy, domainBlockedSql, domainBoundarySql, normalisedHostnameSql,
   publisherAdmissionSql, publisherDomainsSql, requirePublisherDomainAllowed,
   BLUESKY_IN_PROGRESS_SQL, BLUESKY_RECONCILIATION_REQUIRED_SQL, blueskyPublicationStatusLabel,
-  canonicalizeUrl, canonicalUrlHash, guardianRemotePreviewUrl, json,
+  canonicalizeUrl, canonicalUrlHash, json,
   hasPermittedPresentationImage, indexSyndicationHashes, loadSource, localCopyPermissionsMatch,
   isPublisherTenantImageCdnUrl, normaliseArticleAuthorForStorage, permitsImageMetadata, publisherHttpsUrl,
-  requiresImageDomainCheck,
+  inspectPreviewImageUrl, isSharedPlatformImageUrl, storedImagePlatformTenants, storedRemotePreviewUrl,
   readBoundedImageResponse, readRemotePreviewImage, reconcileHomepageLatestSix, reconcileHomepageLatestSixStatement,
   sourcePresentationPlaceholderPath,
   remotePreviewUrl, storeLocalImage, validateLocalImageBytes, z,
@@ -22,7 +22,7 @@ import {
   configuredGlobalActionPlanIndex, GLOBAL_ACTION_PLAN_SOURCE_KEY,
   configuredNewsIndexRoute, NEWS_INDEX_SOURCE_KEYS, newsIndexSourceMatches,
   configuredGuardianRouteKeys, configuredPublisherRssRouteKeys, hostnamePublisherLabel,
-  metadataEditProtectedSql, metadataWorkSourceEligible, seedArticleMetadataWork, storedGuardianRssRoutes,
+  metadataEditProtectedSql, metadataWorkSourceEligible, seedArticleMetadataWork, selectMetadataRepair, storedGuardianRssRoutes,
   normaliseMetadataText, normalisePublisherHeadline, publisherPublicationDate, publisherRssMetadata, resolvePublisherMetadata,
   verifiedPublisherName, type PublisherMetadata,
 } from '@uk-aq-media/discovery';
@@ -113,6 +113,10 @@ const ManualArticleBody = z.object({
   published_at: StoredPublishedAt.nullable().optional(),
   preview_image_url: z.url().max(2048).nullable().optional(),
   publisher_display_title: z.string().trim().min(5).max(1000).nullable().optional(),
+}).strict();
+const MetadataRepairSelection = z.object({
+  ids: z.array(z.number().int().positive()).min(1).max(32),
+  scope: z.enum(['date', 'image', 'date_and_image']),
 }).strict();
 const HeadlineProposal = z.object({
   current: z.string().max(1000), proposed: z.string().min(1).max(1000),
@@ -1206,7 +1210,7 @@ async function lookupArticle(request: Request, db: D1Database): Promise<Response
   return json({ existing: false, ...article,
     source: { source_key: source.source_key, name: source.name, canonical_domain: source.canonical_domain,
       known: identity.source !== null, will_create_disabled_definition: identity.source === null },
-    metadata, metadata_error: metadataError, can_add: true, can_add_approved: true });
+    metadata: publicMetadata(metadata), metadata_error: metadataError, can_add: true, can_add_approved: true });
 }
 
 async function createManualArticle(request: Request, db: D1Database): Promise<Response> {
@@ -1221,13 +1225,16 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
   await requirePublisherDomainAllowed(db, parsed.data.url);
   const sourceKey = identity.source?.source_key ?? `manual-${(await canonicalUrlHash(identity.domain)).slice(0, 12)}`;
   const source = identity.source ?? conservativeManualSource(identity.domain, parsed.data.publisher, sourceKey);
-  const preview = parsed.data.preview_image_url && permitsImageMetadata(source.image_policy)
-    ? (source.source_key === 'the-guardian'
-      ? source.image_policy === 'remote_preview' ? guardianRemotePreviewUrl(parsed.data.preview_image_url) : null
-      : remotePreviewUrl(parsed.data.preview_image_url, source)) : null;
-  if (parsed.data.preview_image_url && !preview) throw new HttpError(400, 'invalid_preview_image_url');
+  const submittedImage = parsed.data.preview_image_url;
+  const sharedImage = submittedImage ? isSharedPlatformImageUrl(submittedImage) : false;
+  const selection = submittedImage && permitsImageMetadata(source.image_policy)
+    ? inspectPreviewImageUrl(submittedImage, source) : null;
+  let preview = selection?.url ?? null;
+  if (submittedImage && !preview && !(sharedImage && selection?.reason === 'preview_image_tenant_missing')) {
+    throw new HttpError(400, selection?.reason ?? 'invalid_preview_image_url');
+  }
   const targets = [identity.canonicalUrl, parsed.data.url];
-  if (preview && requiresImageDomainCheck(preview)) {
+  if (preview) {
     await requirePublisherDomainAllowed(db, preview);
     targets.push(preview);
   }
@@ -1241,8 +1248,9 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
 
   // Reconfirm that a submitted tenant CDN image was published for this article.
   // The tenant path establishes publisher ownership and can contain other articles' images.
-  const verifyPreview = preview !== null && isPublisherTenantImageCdnUrl(preview);
-  if (verifyPreview && source.content_fetch_policy === 'discovery_metadata_only') {
+  const dedicatedTenant = preview !== null && isPublisherTenantImageCdnUrl(preview);
+  const verifyPreview = sharedImage || dedicatedTenant;
+  if (dedicatedTenant && source.content_fetch_policy === 'discovery_metadata_only') {
     throw new HttpError(409, 'article_head_not_permitted');
   }
   let metadata: PublisherMetadata | null = null;
@@ -1257,7 +1265,17 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
           error instanceof HttpError && error.message.startsWith('publisher_domain_blocked:')) throw error;
     }
   }
-  if (verifyPreview && metadata?.image_url !== preview) throw new HttpError(409, 'metadata_proposal_changed');
+  if (verifyPreview) {
+    const submitted = sharedImage && submittedImage
+      ? remotePreviewUrl(submittedImage, source, undefined, storedImagePlatformTenants({
+        ...source, og_image_url: metadata?.image_url, image_platform_provenance: metadata?.image_platform_provenance,
+      })) : preview;
+    if (!submitted || metadata?.image_url !== submitted) {
+      throw new HttpError(409, metadata?.image_error ?? 'metadata_proposal_changed');
+    }
+    preview = submitted;
+  }
+  const imageProvenance = preview && preview === metadata?.image_url ? metadata.image_platform_provenance ?? null : null;
   const compact = metadata?.compact_title && metadata.compact_title === parsed.data.publisher_display_title
     ? metadata.compact_title : null;
   const statements: D1PreparedStatement[] = [];
@@ -1289,19 +1307,19 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
   statements.push(db.prepare(`INSERT INTO media_articles
     (source_key, canonical_url, canonical_url_hash, original_url, title, publisher, author,
      published_at, discovered_at, last_seen_at, status, review_level, approval_method,
-     approval_author_rule_key, og_image_url, image_policy, display_title, display_title_origin, approved_at, revision,
+     approval_author_rule_key, og_image_url, image_platform_provenance, image_policy, display_title, display_title_origin, approved_at, revision,
      mutation_key, created_at, updated_at)
-    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, ?, ?, ?
+    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?
     WHERE ${publisherAdmissionSql(targets)}
       AND EXISTS (SELECT 1 FROM media_sources s WHERE s.source_key = ? AND s.retired_at IS NULL
         AND s.image_policy = ? AND s.canonical_domain = ?
-        ${verifyPreview ? "AND s.content_fetch_policy != 'discovery_metadata_only'" : ''})
+        ${dedicatedTenant ? "AND s.content_fetch_policy != 'discovery_metadata_only'" : ''})
       AND ${admissionOpenSql('?')}`)
     .bind(sourceKey, identity.canonicalUrl, identity.hash, parsed.data.url,
       cleanText(parsed.data.title, 1000), publisher, author,
       normaliseManualPublishedAt(parsed.data.published_at ?? null), now, now,
       parsed.data.initial_status, source.review_level, approved ? 'manual' : null,
-      preview, source.image_policy, compact, compact ? 'publisher' : null,
+      preview, imageProvenance, source.image_policy, compact, compact ? 'publisher' : null,
       approved ? now : null, eventKey, now, now, sourceKey, source.image_policy, source.canonical_domain, identity.hash));
   if (metadataWorkSourceEligible({ ...source, enabled: source.enabled === 1 }, source.image_policy)) {
     statements.push(seedArticleMetadataWork(db, [{ hash: identity.hash, status: 'pending',
@@ -1328,6 +1346,7 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
 }
 
 type MetadataArticle = SourceRow & {
+  image_platform_provenance: string | null;
   id: number; canonical_url: string; canonical_url_hash: string; original_url: string;
   title: string; publisher: string; author: string | null; display_title: string | null;
   article_image_policy: SourceRow['image_policy']; og_image_url: string | null;
@@ -1338,7 +1357,7 @@ type MetadataArticle = SourceRow & {
 
 async function articleForMetadata(db: D1Database, id: number): Promise<MetadataArticle> {
   const row = await db.prepare(`SELECT a.id, a.canonical_url, a.canonical_url_hash, a.original_url,
-      a.title, a.publisher, a.author, a.display_title, a.og_image_url, a.published_at, a.topics_json,
+      a.title, a.publisher, a.author, a.display_title, a.og_image_url, a.image_platform_provenance, a.published_at, a.topics_json,
       a.status, a.revision, a.image_policy AS article_image_policy,
       ${metadataEditProtectedSql('a.id', 'original-title')} AS protected_title,
       ${metadataEditProtectedSql('a.id', 'author')} AS protected_author,
@@ -1414,12 +1433,14 @@ async function metadataProposals(db: D1Database, row: MetadataArticle, targets: 
 
 async function localCopyPublisherImageUrl(db: D1Database,
   row: { source_key: string; canonical_domain: string; canonical_url: string;
-    article_image_policy: string; source_image_policy: string },
+    article_image_policy: string; source_image_policy: string; og_image_url?: string | null;
+    image_platform_provenance?: string | null },
   raw: string): Promise<string> {
   if (!localCopyPermissionsMatch(row) || row.source_key === 'the-guardian') {
     throw new HttpError(409, 'local_copy_not_permitted');
   }
-  const url = /^https:\/\//i.test(raw) ? remotePreviewUrl(raw, row) : null;
+  const url = remotePreviewUrl(raw, row, undefined,
+    raw === row.og_image_url ? storedImagePlatformTenants(row) : undefined);
   if (!url || new URL(url).hash) throw new HttpError(400, 'invalid_local_copy_publisher_image_url');
   const articleHost = new URL(row.canonical_url).hostname;
   if ([articleHost, `www.${articleHost}`].includes(new URL(url).hostname) &&
@@ -1432,11 +1453,32 @@ async function localCopyPublisherImageUrl(db: D1Database,
 
 async function operatorImageIdentityMetadata(db: D1Database, row: MetadataArticle,
   input: z.infer<typeof OperatorImageIdentity>, targets: string[]): Promise<PublisherMetadata> {
-  const url = await localCopyPublisherImageUrl(db, { ...row, source_image_policy: row.image_policy },
-    input.publisher_image_url);
+  const raw = input.publisher_image_url;
+  let evidence: PublisherMetadata | undefined;
+  if (isSharedPlatformImageUrl(raw)) {
+    if (!localCopyPermissionsMatch({ ...row, source_image_policy: row.image_policy })) {
+      throw new HttpError(409, 'local_copy_not_permitted');
+    }
+    evidence = await fetchMetadata(db, row.id, row, row, undefined, target => targets.push(target));
+    const checked = remotePreviewUrl(raw, row, undefined, storedImagePlatformTenants({
+      ...row, og_image_url: evidence.image_url, image_platform_provenance: evidence.image_platform_provenance,
+    }));
+    if (!checked || checked !== evidence.image_url) throw new HttpError(409,
+      evidence.image_error ?? 'metadata_proposal_changed');
+  }
+  const url = await localCopyPublisherImageUrl(db, { ...row, source_image_policy: row.image_policy,
+    ...(evidence && { og_image_url: evidence.image_url, image_platform_provenance: evidence.image_platform_provenance }),
+  }, evidence?.image_url ?? raw);
   targets.push(url);
   return { publisher: null, title: null, compact_title: null, author: null, published_at: null,
-    image_url: url, image_error: null, checked_at: new Date().toISOString() };
+    image_url: url, image_platform_provenance: evidence?.image_platform_provenance,
+    image_error: null, checked_at: new Date().toISOString() };
+}
+
+function publicMetadata(metadata: PublisherMetadata | null) {
+  if (!metadata) return null;
+  const { image_platform_provenance: _provenance, ...fields } = metadata;
+  return fields;
 }
 
 async function previewMetadata(request: Request, db: D1Database, id: number): Promise<Response> {
@@ -1456,11 +1498,11 @@ async function previewMetadata(request: Request, db: D1Database, id: number): Pr
   const observedHold = admissionDetails(await loadAdmission(db, row.canonical_url_hash));
   const hasUsefulChange = Object.values(changes).some(Boolean);
   return json({ article: { id, title: row.title, publisher: row.publisher,
-    status: row.status, revision: row.revision, og_image_url: row.og_image_url }, metadata, changes,
+    status: row.status, revision: row.revision, og_image_url: row.og_image_url }, metadata: publicMetadata(metadata), changes,
     admission_hold: observedHold,
     has_useful_change: hasUsefulChange,
     reason: hasUsefulChange || metadata.image_error || metadata.partial_failure || metadata.identity_diagnostic ||
-      metadata.published_at_conflict ? null : 'metadata_complete_or_unchanged' });
+      metadata.published_at_error ? null : 'metadata_complete_or_unchanged' });
 }
 
 async function applyMetadata(request: Request, db: D1Database, id: number): Promise<Response> {
@@ -1544,6 +1586,7 @@ async function applyMetadata(request: Request, db: D1Database, id: number): Prom
     after });
   const [changed] = await db.batch([
     db.prepare(`UPDATE media_articles SET title = ?, publisher = ?, author = ?, og_image_url = ?,
+      image_platform_provenance = ?,
       preview_metadata_checked_at = CASE WHEN ? THEN ? ELSE preview_metadata_checked_at END,
       display_title = ?, display_title_origin = CASE WHEN ? IS NOT NULL THEN 'publisher' ELSE display_title_origin END,
       published_at = ?, revision = revision + 1, mutation_key = ?, updated_at = ?
@@ -1557,7 +1600,9 @@ async function applyMetadata(request: Request, db: D1Database, id: number): Prom
         AND ${body.operator_image_identity ? admissionOpenSql('media_articles.canonical_url_hash')
           : `(status != 'pending' OR ${admissionOpenSql('media_articles.canonical_url_hash')})`}
         AND ${publisherAdmissionSql(targets)}`)
-      .bind(title, publisher, author, after.image, Number(changeImage && !body.operator_image_identity), metadata.checked_at,
+      .bind(title, publisher, author, after.image,
+        changeImage ? metadata.image_platform_provenance ?? null : row.image_platform_provenance,
+        Number(changeImage && !body.operator_image_identity), metadata.checked_at,
         after.display_title, display, after.published_at, eventKey, now, id, row.revision,
         row.source_key, row.article_image_policy, row.title, row.publisher, row.author,
         row.og_image_url, row.display_title, row.published_at, row.image_policy, row.name,
@@ -1701,12 +1746,12 @@ async function uploadLocalImage(request: Request, env: MediaAdminEnv, id: number
     }
     return articleDetail(env.MEDIA_DB, id);
   }
-  const article = await env.MEDIA_DB.prepare(`SELECT a.revision, a.og_image_url, a.source_key,
+  const article = await env.MEDIA_DB.prepare(`SELECT a.revision, a.og_image_url, a.image_platform_provenance, a.source_key,
       a.canonical_url, a.original_url, s.canonical_domain,
       a.image_policy AS article_image_policy, s.image_policy AS source_image_policy
     FROM media_articles a JOIN media_sources s ON s.source_key = a.source_key AND s.retired_at IS NULL
     WHERE a.id = ?`).bind(id).first<{
-      revision: number; og_image_url: string | null;
+      revision: number; og_image_url: string | null; image_platform_provenance: string | null;
       source_key: string; canonical_domain: string; canonical_url: string; original_url: string;
       article_image_policy: string; source_image_policy: string;
     }>();
@@ -1797,13 +1842,13 @@ async function removeLocalImage(request: Request, env: MediaAdminEnv, id: number
 }
 
 async function adminImage(env: MediaAdminEnv, id: number): Promise<Response> {
-  const row = await env.MEDIA_DB.prepare(`SELECT a.source_key, a.og_image_url,
+  const row = await env.MEDIA_DB.prepare(`SELECT a.source_key, a.og_image_url, a.image_platform_provenance,
       a.image_policy AS article_image_policy, s.image_policy AS source_image_policy,
       s.canonical_domain, li.object_key, li.source_image_url, li.content_type,
       li.byte_size FROM media_articles a JOIN media_sources s
       ON s.source_key = a.source_key LEFT JOIN media_article_local_images li
       ON li.article_id = a.id WHERE a.id = ?`).bind(id).first<{
-        source_key: string; og_image_url: string | null; article_image_policy: string;
+        source_key: string; og_image_url: string | null; article_image_policy: string; image_platform_provenance: string | null;
         source_image_policy: string; canonical_domain: string; object_key: string | null;
         source_image_url: string | null; content_type: string | null; byte_size: number | null;
       }>();
@@ -1824,8 +1869,7 @@ async function adminImage(env: MediaAdminEnv, id: number): Promise<Response> {
   }
   if (row.article_image_policy !== 'remote_preview' ||
       row.source_image_policy !== 'remote_preview') throw new HttpError(404, 'image_not_found');
-  const imageUrl = row.source_key === 'the-guardian' ? guardianRemotePreviewUrl(row.og_image_url)
-    : remotePreviewUrl(row.og_image_url, row);
+  const imageUrl = storedRemotePreviewUrl(row);
   if (!imageUrl) {
     const placeholderPath = sourcePresentationPlaceholderPath(row);
     if (!placeholderPath) throw new HttpError(404, 'image_not_found');
@@ -2186,6 +2230,18 @@ export async function handleEditorialDashboard(request: Request, env: MediaAdmin
     if (request.method === 'PUT') return uploadLocalImage(request, env, id);
     if (request.method === 'DELETE') return removeLocalImage(request, env, id);
     return json({ error: 'method_not_allowed' }, 405);
+  }
+  if (url.pathname === '/admin/articles/metadata-repair') {
+    const queue = request.method === 'PUT';
+    if (!queue && request.method !== 'GET') return json({ error: 'method_not_allowed' }, 405);
+    const input = MetadataRepairSelection.safeParse(queue ? await readJson(request) : {
+      ids: url.searchParams.get('ids')?.split(',').map(Number),
+      scope: url.searchParams.get('scope'),
+    });
+    if (!input.success) throw new HttpError(400, 'invalid_metadata_repair_selection');
+    const ids = [...new Set(input.data.ids)];
+    const articles = await selectMetadataRepair(env.MEDIA_DB, ids, input.data.scope, queue);
+    return json({ queued: queue, scope: input.data.scope, articles });
   }
   const metadataMatch = /^\/admin\/articles\/([1-9]\d*)\/metadata\/(preview|apply)$/.exec(url.pathname);
   if (metadataMatch) {

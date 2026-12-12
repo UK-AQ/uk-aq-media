@@ -1,5 +1,5 @@
 import {
-  permitsImageMetadata, publisherHttpsUrl, remotePreviewUrl, type Source,
+  permitsImageMetadata, publisherHttpsUrl, remotePreviewUrl, type ImagePlatformTenants, type Source,
 } from '@uk-aq-media/core';
 import { ScanError } from './rss';
 import {
@@ -18,7 +18,9 @@ const EXCLUDED_IMAGE_URL_HINT =
   /(?:^|[\/_-])(avatar|badge|brand|cookie|favicon|icon|logo|profile|share|social|sprite|tracking)(?:[\/_-]|\.|$)/i;
 const IMAGE_FILE = /\.(?:avif|gif|jpe?g|png|webp)(?:[?#]|$)/i;
 
-type PreviewSource = Pick<Source, 'source_key' | 'canonical_domain' | 'image_policy'>;
+type PreviewSource = Pick<Source, 'source_key' | 'canonical_domain' | 'image_policy'> & {
+  platformTenants?: ImagePlatformTenants;
+};
 type Element = { tag: string; semantic: boolean; excluded: boolean; needsLandmark: boolean };
 
 function attributes(tag: string): Map<string, string> {
@@ -36,7 +38,7 @@ function decodeUrlEntities(value: string): string {
 function permitted(raw: string | null | undefined, articleUrl: string,
   source: PreviewSource): string | null {
   if (!raw) return null;
-  return remotePreviewUrl(decodeUrlEntities(raw.trim()), source, articleUrl);
+  return remotePreviewUrl(decodeUrlEntities(raw.trim()), source, articleUrl, source.platformTenants);
 }
 
 function structuredCandidates(value: unknown): string[] {

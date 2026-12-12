@@ -1,5 +1,5 @@
-import { allTopicsPredicate, selectedTopicSlugs, boundedLimit, readRemotePreviewImage, guardianRemotePreviewUrl, publicSyndicationVisibilitySql, homepageLatestSixSnapshot, homepageLatestSixState, HttpError, httpFailure, json, meaningfulSearchTerms, MAX_SEARCH_QUERY_CHARACTERS, reconcileHomepageLatestSix, remotePreviewUrl, currentLocalImageVersion, permittedStoredImageUrl, publicPreviewImageUrl,
-  requiresImageDomainCheck, requirePublisherDomainAllowed, type PublicArticle } from '@uk-aq-media/core';
+import { allTopicsPredicate, selectedTopicSlugs, boundedLimit, readRemotePreviewImage, publicSyndicationVisibilitySql, homepageLatestSixSnapshot, homepageLatestSixState, HttpError, httpFailure, json, meaningfulSearchTerms, MAX_SEARCH_QUERY_CHARACTERS, reconcileHomepageLatestSix, storedRemotePreviewUrl, currentLocalImageVersion, permittedStoredImageUrl, publicPreviewImageUrl,
+  blockedPublisherHosts, requirePublisherDomainAllowed, type PublicArticle } from '@uk-aq-media/core';
 import { imageCacheVersion, versionedArticleImageUrl } from './image-cache-version';
 import { handleResearchPublic } from './research';
 
@@ -16,6 +16,7 @@ type FeedRow = PublicArticle & PreviewSelection & { feed_sort_at: string; topics
   topic_slugs_json?: string;
   pollutants_json: string; locations_json: string };
 type ImageRow = {
+  image_platform_provenance: string | null;
   source_key: string;
   og_image_url: string | null;
   canonical_domain: string;
@@ -31,6 +32,7 @@ const SEARCH_FIELDS = ['title', 'publication', 'author', 'content'] as const;
 type SearchField = typeof SEARCH_FIELDS[number];
 
 const IMAGE_CACHE_TTL_SECONDS = 24 * 60 * 60;
+const CACHED_IMAGE_ORIGINS = 'X-Media-Image-Origins';
 const HOMEPAGE_CACHE_TTL_SECONDS = 24 * 60 * 60;
 
 type HomepageRow = {
@@ -246,7 +248,7 @@ function imageResponse(bytes: Uint8Array, contentType: string): Response {
 
 async function articleImage(request: Request, env: MediaPublicEnv,
   context: ExecutionContext, id: number): Promise<Response> {
-  const row = await env.MEDIA_DB.prepare(`SELECT a.source_key, a.og_image_url,
+  const row = await env.MEDIA_DB.prepare(`SELECT a.source_key, a.og_image_url, a.image_platform_provenance,
     a.image_policy AS article_image_policy, s.image_policy AS source_image_policy,
     s.canonical_domain, li.object_key AS local_image_object_key,
     li.source_image_url AS local_image_source_url,
@@ -282,11 +284,9 @@ async function articleImage(request: Request, env: MediaPublicEnv,
   }
   if (row.article_image_policy !== 'remote_preview' ||
       row.source_image_policy !== 'remote_preview') throw new HttpError(404, 'image_not_found');
-  const publisherUrl = row.source_key === 'the-guardian'
-    ? guardianRemotePreviewUrl(row.og_image_url)
-    : remotePreviewUrl(row.og_image_url, row);
+  const publisherUrl = storedRemotePreviewUrl(row);
   if (!publisherUrl || !row.og_image_url) throw new HttpError(404, 'image_not_found');
-  if (requiresImageDomainCheck(publisherUrl)) await requirePublisherDomainAllowed(env.MEDIA_DB, publisherUrl);
+  await requirePublisherDomainAllowed(env.MEDIA_DB, publisherUrl);
 
   const expectedVersion = await imageCacheVersion(row.og_image_url);
   const suppliedVersion = requestUrl.searchParams.get('v');
@@ -299,18 +299,30 @@ async function articleImage(request: Request, env: MediaPublicEnv,
     } });
   }
   const cacheKey = new Request(canonicalImageUrl, { method: 'GET' });
-  try {
-    const cached = await caches.default.match(cacheKey);
-    if (cached) return cached;
-  } catch {
+  let cached: Response | undefined;
+  try { cached = await caches.default.match(cacheKey); }
+  catch {
     console.warn(JSON.stringify({ event: 'article_image_cache_read_failed', article_id: id }));
   }
+  const cachedHosts = cached?.headers.get(CACHED_IMAGE_ORIGINS)?.split(',');
+  if (cached && cachedHosts?.[0] === new URL(publisherUrl).hostname) {
+    const redirectHosts = cachedHosts.slice(1);
+    if (redirectHosts.length && (await blockedPublisherHosts(env.MEDIA_DB, redirectHosts)).size) {
+      throw new HttpError(404, 'image_not_found');
+    }
+    const headers = new Headers(cached.headers);
+    headers.delete(CACHED_IMAGE_ORIGINS);
+    return new Response(cached.body, { status: cached.status, headers });
+  }
 
-  const { bytes, contentType } = await readRemotePreviewImage(publisherUrl, row,
+  const { bytes, contentType, hosts } = await readRemotePreviewImage(publisherUrl, row,
     url => requirePublisherDomainAllowed(env.MEDIA_DB, url));
   const response = imageResponse(bytes, contentType);
+  const headers = new Headers(response.headers);
+  headers.set(CACHED_IMAGE_ORIGINS, hosts.join(','));
+  const cacheResponse = new Response(response.clone().body, { status: response.status, headers });
   context.waitUntil((async () => {
-    try { await caches.default.put(cacheKey, response.clone()); }
+    try { await caches.default.put(cacheKey, cacheResponse); }
     catch {
       console.warn(JSON.stringify({ event: 'article_image_cache_write_failed', article_id: id }));
     }

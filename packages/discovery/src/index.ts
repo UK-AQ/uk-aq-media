@@ -84,6 +84,7 @@ export const DiscoveryMessageSchema = z.discriminatedUnion('type', [
     hashes: z.array(z.string().regex(/^[a-f0-9]{64}$/)).min(1).max(10) }).strict(),
 ]);
 export type DiscoveryMessage = z.infer<typeof DiscoveryMessageSchema>;
+export { selectMetadataRepair } from './article-metadata-work';
 export { ScanError } from './rss';
 export { configuredNewsIndexRoute, NEWS_INDEX_SOURCE_KEYS, newsIndexSourceMatches } from './news-index';
 export { isDeterministicPublisherRssFailure, isPublisherRssWork, isTransientPublisherRssFailure,
@@ -442,7 +443,10 @@ async function resolveDiscoveryMetadata(db: D1Database, source: Source, articles
       }
       article.author ??= metadata.author;
       article.published_at ??= metadata.published_at;
-      article.preview_url ??= metadata.image_url;
+      if (!article.preview_url && !image) {
+        article.preview_url = metadata.image_url;
+        article.image_platform_provenance = metadata.image_platform_provenance;
+      }
       if (!article.display_title && metadata.compact_title) {
         article.display_title = metadata.compact_title;
         article.display_title_origin = 'publisher';
@@ -647,8 +651,8 @@ export async function runSourceScan(db: D1Database, sourceKey: string, routeKey:
     const statements: D1PreparedStatement[] = [];
     let acceptedArticles: DiscoveredArticle[] = [];
     const blockedHosts = await blockedPublisherHosts(db,
-      result.articles.flatMap(article => [publisherHostname(article.canonical_url),
-        publisherHostname(article.original_url)]));
+      result.articles.flatMap(article => [article.canonical_url, article.original_url,
+        ...(article.preview_url ? [article.preview_url] : [])].map(publisherHostname)));
     const acceptedRules = new Map<string, AuthorRule[]>();
     // AQN and generic publisher routes remain at <=20 items; Guardian is <=10 per route.
     // At most article, possible-duplicate hold and provider-evidence statements per item remain
@@ -658,6 +662,10 @@ export async function runSourceScan(db: D1Database, sourceKey: string, routeKey:
           blockedHosts.has(publisherHostname(article.original_url))) {
         filtered++;
         continue;
+      }
+      if (article.preview_url && blockedHosts.has(publisherHostname(article.preview_url))) {
+        article.preview_url = null;
+        article.image_platform_provenance = null;
       }
       const matchedRules = publisherDiscoveryRules(source, routeKey ?? sourceKey, article, rules);
       if (!matchedRules) { filtered++; continue; }

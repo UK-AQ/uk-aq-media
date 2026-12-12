@@ -92,7 +92,6 @@ const sourcePreviewImageHostnames: Readonly<Record<string, readonly string[]>> =
   'the-guardian': ['i.guim.co.uk'],
   openaq: ['cdn-images-1.medium.com'],
   'phys-org': ['scx2.b-cdn.net'],
-  dsawsp: ['cdn.prod.website-files.com'],
 };
 
 const publisherDomainPreviewImageHostnames: Readonly<Record<string, readonly string[]>> = {
@@ -103,10 +102,54 @@ const publisherDomainPreviewImageHostnames: Readonly<Record<string, readonly str
   'opb.org': ['opb-opb-prod.cdn.arcpublishing.com'],
 };
 
-const webflowPreviewDirectories: Readonly<Record<string, string>> = {
-  'familiesforcleanair.org': '/6a5c2ef397f2467acf4d41b7/',
-  'uk100.org': '/695fd77a8911373012667194/',
+export type ImagePlatform = 'squarespace' | 'webflow';
+export type ImagePlatformTenants = Partial<Record<ImagePlatform, string | null>>;
+export type StoredPreviewIdentity = PublisherDomainIdentity & {
+  og_image_url?: string | null;
+  image_platform_provenance?: string | null;
 };
+
+const SITE_ID = /^[a-f0-9]{24}$/i;
+const sharedImageCdns = new Map<string, { platform: ImagePlatform; path: RegExp }>([
+  ['static1.squarespace.com', { platform: 'squarespace', path: /^\/static\/([a-fA-F0-9]{24})\/(.+)$/ }],
+  ['images.squarespace-cdn.com', { platform: 'squarespace', path: /^\/content\/(?:v1\/)?([a-fA-F0-9]{24})\/(.+)$/ }],
+  ['cdn.prod.website-files.com', { platform: 'webflow', path: /^\/([a-fA-F0-9]{24})\/(.+)$/ }],
+]);
+
+const verifiedPlatformTenants = new Map<string, Partial<Record<ImagePlatform, readonly string[]>>>([
+  ['mumsforlungs.org', { squarespace: ['60fe62a6c0eb074f99a31664'] }],
+  ['breathelondon-communities.org', { squarespace: ['67f93e370d213673ed23e496'] }],
+  ['familiesforcleanair.org', { webflow: ['6a5c2ef397f2467acf4d41b7'] }],
+  ['uk100.org', { webflow: ['695fd77a8911373012667194'] }],
+  // DSAWSP first-party markup identifies the site and its original asset directory.
+  ['dsawsp.org', { webflow: ['5ea151307882811ed02c4347', '5ea15130788281225d2c434e'] }],
+]);
+
+export function imagePlatformSiteId(value: unknown): string | undefined {
+  return typeof value === 'string' && SITE_ID.test(value) ? value.toLowerCase() : undefined;
+}
+
+export function previewImageProvenance(image: string | null, source: PublisherDomainIdentity,
+  tenants?: ImagePlatformTenants): string | null {
+  const squarespace = tenants?.squarespace === null ? null : imagePlatformSiteId(tenants?.squarespace);
+  const webflow = tenants?.webflow === null ? null : imagePlatformSiteId(tenants?.webflow);
+  return image && (squarespace !== undefined || webflow !== undefined) ? JSON.stringify({
+    image, publisher: normaliseDomain(source.canonical_domain), tenants: { squarespace, webflow },
+  }) : null;
+}
+
+export function storedImagePlatformTenants(source: StoredPreviewIdentity): ImagePlatformTenants | undefined {
+  if (!source.image_platform_provenance || !source.og_image_url) return undefined;
+  try {
+    const stored = JSON.parse(source.image_platform_provenance);
+    if (stored.image !== source.og_image_url ||
+        stored.publisher !== normaliseDomain(source.canonical_domain) || !stored.tenants) return undefined;
+    return {
+      squarespace: stored.tenants.squarespace === null ? null : imagePlatformSiteId(stored.tenants.squarespace),
+      webflow: stored.tenants.webflow === null ? null : imagePlatformSiteId(stored.tenants.webflow),
+    };
+  } catch { return undefined; }
+}
 
 const CNA_IMAGE_HOST = 'dam.mediacorp.sg';
 const CNA_IMAGE_NAMESPACE = '/mediacorp/cna/image/';
@@ -126,94 +169,106 @@ export function isPublisherTenantImageCdnUrl(url: string): boolean {
   return publisherTenantImageCdns.has(new URL(url).hostname);
 }
 
+export function isSharedPlatformImageUrl(raw: string): boolean {
+  const url = safeImageUrl(raw);
+  return Boolean(url && sharedImageCdns.has(url.hostname));
+}
+
 export function requiresImageDomainCheck(url: string): boolean {
   const { hostname } = new URL(url);
-  return hostname === CNA_IMAGE_HOST || publisherTenantImageCdns.has(hostname);
+  return hostname === CNA_IMAGE_HOST || publisherTenantImageCdns.has(hostname) || sharedImageCdns.has(hostname);
 }
 
-function exactPreviewImageUrl(raw: unknown, hostnames: readonly string[]): string | null {
-  if (typeof raw !== 'string' || raw.length > 2048) return null;
-  const authority = /^[a-z][a-z\d+.-]*:\/\/([^/?#]*)/i.exec(raw)?.[1];
-  const hostAndPort = authority?.slice(authority.lastIndexOf('@') + 1);
-  if (hostAndPort && (hostAndPort.startsWith('[')
-    ? /^\[[^\]]+\]:\d+$/.test(hostAndPort) : /:\d+$/.test(hostAndPort))) return null;
+type PreviewUrlFailure = 'invalid_preview_image_url' | 'invalid_preview_image_host' |
+  'invalid_preview_image_path' | 'preview_image_tenant_missing' | 'preview_image_tenant_conflict';
+
+function safeImageUrl(raw: unknown, baseUrl?: string): URL | null {
+  if (typeof raw !== 'string' || !raw || raw.length > 2048 || /[\s\u0000-\u001f\u007f#]/.test(raw)) return null;
+  const rawPath = raw.split('?', 1)[0]!;
+  if (/\\|%(?:0[0-9a-f]|1[0-9a-f]|7f|2e|2f|5c|25)|(?:^|\/)\.{1,2}(?:\/|$)/i.test(rawPath)) return null;
+  const authority = /^(?:https?:)?\/\/([^/?#]*)/i.exec(raw)?.[1];
+  if (authority !== undefined && (!authority || /[:@%]/.test(authority))) return null;
+  if (/^[a-z][a-z\d+.-]*:/i.test(raw) && authority === undefined) return null;
   try {
-    const url = new URL(raw);
-    return url.protocol === 'https:' && !url.username && !url.password && !url.port &&
-      hostnames.includes(url.hostname.toLowerCase()) ? url.href : null;
+    const url = new URL(raw, baseUrl);
+    const host = url.hostname;
+    // Preview destinations must be public DNS names on an allowed publisher or CDN.
+    if (url.username || url.password || url.port || host.length > 253 || !host.includes('.') ||
+        !host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) ||
+        /(?:^|\.)(?:localhost|local|localdomain|internal|lan|home|onion)$|\.$|^(?:[0-9]+\.){3}[0-9]+$/.test(host)) return null;
+    return url;
   } catch { return null; }
 }
 
-export function remotePreviewUrl(raw: unknown, source: PublisherDomainInput, baseUrl?: string): string | null {
-  if (typeof raw !== 'string' || raw.length > 2048) return null;
-  let candidate = raw;
-  let url: URL;
-  try {
-    if (baseUrl && !/^[a-z][a-z\d+.-]*:/i.test(raw)) {
-      candidate = raw.startsWith('//') ? new URL(baseUrl).protocol + raw : new URL(raw, baseUrl).href;
+export function inspectPreviewImageUrl(raw: unknown, source: PublisherDomainInput, baseUrl?: string,
+  tenants?: ImagePlatformTenants): { url: string; reason?: never; platform?: ImagePlatform; tenantId?: string } |
+  { url?: never; reason: PreviewUrlFailure } {
+  const url = safeImageUrl(raw, baseUrl);
+  if (!url) return { reason: 'invalid_preview_image_url' };
+  const { hostname, pathname } = url;
+  const shared = sharedImageCdns.get(hostname);
+  // Absolute publisher URLs may carry signed queries. Preserve their spelling.
+  const selected = typeof raw === 'string' && /^https?:\/\//i.test(raw) ? raw : url.href;
+  const legacy = shared?.platform === 'squarespace' && url.protocol === 'http:';
+  if (url.protocol !== 'https:' && !legacy) return { reason: 'invalid_preview_image_url' };
+  const domain = normaliseDomain(typeof source === 'string' ? source : source.canonical_domain);
+  if (shared) {
+    const [, site, asset] = shared.path.exec(pathname) ?? [];
+    let assetPath: string;
+    try { assetPath = decodeURIComponent(asset ?? ''); }
+    catch { return { reason: 'invalid_preview_image_path' }; }
+    if (!site || assetPath.startsWith('/') || assetPath.includes('//') ||
+        !/\.(?:avif|gif|jpe?g|png|webp)$/i.test(assetPath) ||
+        /(?:^|\/)(?:avatars?|favicons?|templates?|css|scripts?|profiles?|fonts?|icons?|logos?)(?:\/|[._-]|$)/i.test(assetPath) ||
+        /[\u0000-\u001f\u007f]/.test(assetPath)) return { reason: 'invalid_preview_image_path' };
+    const verified = verifiedPlatformTenants.get(domain)?.[shared.platform] ?? [];
+    const observed = tenants?.[shared.platform];
+    if (observed === null) return { reason: 'preview_image_tenant_conflict' };
+    if (!verified.length && !observed) return { reason: 'preview_image_tenant_missing' };
+    const tenantId = site.toLowerCase();
+    for (const [owner, platforms] of verifiedPlatformTenants) {
+      if (owner !== domain && platforms[shared.platform]?.includes(tenantId)) {
+        return { reason: 'preview_image_tenant_conflict' };
+      }
     }
-    url = new URL(candidate);
-  } catch { return null; }
-  const tenantCdn = publisherTenantImageCdns.get(url.hostname);
-  if (tenantCdn) {
-    // Check the raw path before URL parsing can collapse dot segments.
-    // Check the literal authority so even an explicit default port is rejected.
-    const rawPath = raw.split(/[?#]/, 1)[0]!;
-    return typeof source !== 'string' && normaliseDomain(source.canonical_domain) === tenantCdn.publisher &&
-      candidate.toLowerCase().startsWith(`https://${url.hostname}/`) &&
-      !/[\s\u0000-\u001f\u007f#]/.test(raw) &&
-      !/\\|%(?:2e|2f|5c|25)|(?:^|\/)\.{1,2}(?:\/|$)/i.test(rawPath) &&
-      tenantCdn.path.test(url.pathname) ? candidate : null;
-  }
-  const publisherUrl = publisherHttpsUrl(candidate, source);
-  if (publisherUrl || typeof source === 'string') return publisherUrl;
-  const domain = normaliseDomain(source.canonical_domain);
-  const additionalHostnames = [
-    ...(sourcePreviewImageHostnames[source.source_key] ?? []),
-    ...(publisherDomainPreviewImageHostnames[domain] ?? []),
-  ];
-  const external = exactPreviewImageUrl(candidate, additionalHostnames);
-  if (domain === 'channelnewsasia.com') {
-    const cna = exactPreviewImageUrl(candidate, [CNA_IMAGE_HOST]);
-    if (cna) {
-      // Check the original spelling before URL parsing can collapse dot segments.
-      const rawPath = raw.split(/[?#]/, 1)[0]!;
-      const { pathname: path, hash } = new URL(cna);
-      const namespace = path.indexOf(CNA_IMAGE_NAMESPACE);
-      if (!hash && candidate.toLowerCase().startsWith(`https://${CNA_IMAGE_HOST}/`) &&
-          !/[\\\s]|%(?:2e|2f|5c|25)|(?:^|\/)\.{1,2}(?:\/|$)/i.test(rawPath) &&
-          path.startsWith('/image/upload/') && namespace >= '/image/upload'.length &&
-          /[^/]/.test(path.slice(namespace + CNA_IMAGE_NAMESPACE.length))) return candidate;
-      return null;
+    if (tenantId !== observed && !verified.includes(tenantId)) return { reason: 'preview_image_tenant_conflict' };
+    if (verified.includes(tenantId) && observed && !verified.includes(observed)) {
+      return { reason: 'preview_image_tenant_conflict' };
     }
+    return { url: legacy ? selected.replace(/^http:/i, 'https:') : selected, platform: shared.platform, tenantId };
   }
-  const webflowDirectory = webflowPreviewDirectories[domain];
-  if (webflowDirectory) {
-    const webflow = exactPreviewImageUrl(candidate, ['cdn.prod.website-files.com']);
-    if (webflow && new URL(webflow).pathname.startsWith(webflowDirectory)) return webflow;
+  const tenant = publisherTenantImageCdns.get(hostname);
+  if (tenant) {
+    if (typeof source === 'string' || domain !== tenant.publisher) return { reason: 'invalid_preview_image_host' };
+    return tenant.path.test(pathname) ? { url: selected } : { reason: 'invalid_preview_image_path' };
   }
-  // Upgrade only this publisher's exact Squarespace image host and site path.
-  if (domain === 'breathelondon-communities.org') {
-    const staticImage = exactPreviewImageUrl(candidate.replace(/^http:\/\//i, 'https://'),
-      ['static1.squarespace.com']);
-    if (staticImage && new URL(staticImage).pathname.startsWith('/static/67f93e370d213673ed23e496/')) {
-      return staticImage;
-    }
-    // The legacy static host redirects to this exact site-specific CDN path.
-    const redirected = exactPreviewImageUrl(candidate, ['images.squarespace-cdn.com']);
-    if (redirected && new URL(redirected).pathname.startsWith('/content/67f93e370d213673ed23e496/')) {
-      return redirected;
-    }
+  if (hostname === CNA_IMAGE_HOST) {
+    if (typeof source === 'string' || domain !== 'channelnewsasia.com') return { reason: 'invalid_preview_image_host' };
+    const namespace = pathname.indexOf(CNA_IMAGE_NAMESPACE);
+    return pathname.startsWith('/image/upload/') && namespace >= '/image/upload'.length &&
+      /[^/]/.test(pathname.slice(namespace + CNA_IMAGE_NAMESPACE.length))
+      ? { url: selected } : { reason: 'invalid_preview_image_path' };
   }
-  if (source.source_key === 'mums-for-lungs') {
-    const squarespace = exactPreviewImageUrl(candidate, ['images.squarespace-cdn.com']);
-    if (!squarespace) return external;
-    return new URL(squarespace).pathname.startsWith('/content/v1/60fe62a6c0eb074f99a31664/')
-      ? squarespace : null;
+  if (typeof source !== 'string' && source.source_key === 'the-guardian') {
+    return hostname === 'i.guim.co.uk' ? { url: selected } : { reason: 'invalid_preview_image_host' };
   }
-  return external;
+  if (matchedPublisherDomain(hostname, source) || typeof source !== 'string' && (
+    (Object.hasOwn(sourcePreviewImageHostnames, source.source_key) &&
+      sourcePreviewImageHostnames[source.source_key]!.includes(hostname)) ||
+    (Object.hasOwn(publisherDomainPreviewImageHostnames, domain) &&
+      publisherDomainPreviewImageHostnames[domain]!.includes(hostname)))) return { url: selected };
+  return { reason: 'invalid_preview_image_host' };
+}
+
+export function remotePreviewUrl(raw: unknown, source: PublisherDomainInput, baseUrl?: string,
+  tenants?: ImagePlatformTenants): string | null {
+  return inspectPreviewImageUrl(raw, source, baseUrl, tenants).url ?? null;
+}
+
+export function storedRemotePreviewUrl(source: StoredPreviewIdentity): string | null {
+  return remotePreviewUrl(source.og_image_url, source, undefined, storedImagePlatformTenants(source));
 }
 
 export function guardianRemotePreviewUrl(raw: unknown): string | null {
-  return exactPreviewImageUrl(raw, sourcePreviewImageHostnames['the-guardian']!);
+  return remotePreviewUrl(raw, { source_key: 'the-guardian', canonical_domain: 'theguardian.com' });
 }

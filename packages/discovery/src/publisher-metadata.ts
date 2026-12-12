@@ -6,6 +6,7 @@ import { fetchArticleHeadMetadata, normaliseMetadataText, normalisePublisherHead
 import { revalidatePublisherRequest, type PublisherArticleMetadataTarget } from './article-metadata-fetch';
 import { configuredPublisherRssRouteKeys, discoverPublisherRss } from './publisher-rss';
 import { ScanError } from './rss';
+import { publicationEvidence } from './publisher-publication-date';
 import { fetchFamiliesForCleanAirPublishedDate } from './families-for-clean-air-date';
 
 type Publisher = Pick<Source, 'source_key' | 'canonical_domain' | 'name'>;
@@ -50,12 +51,13 @@ export async function resolvePublisherHeadMetadata(article: string | PublisherAr
   requireAllowedUrl: (url: string) => Promise<void>,
   existing?: { title: string; author: string | null; published_at: string | null;
     image_url: string | null; display_title?: string | null; fresh?: boolean; verifyAccess?: boolean;
-    revalidate?: boolean; admissionRecheck?: boolean }) {
+    revalidate?: boolean; admissionRecheck?: boolean; needAuthor?: boolean; needDate?: boolean; needImage?: boolean }) {
   const metadata = await fetchArticleHeadMetadata(article, source, requireAllowedUrl, {
-    enabled: true, needAuthor: !existing?.author, needDate: !existing?.published_at,
-    needImage: !existing?.image_url, needHeadline: !existing || Boolean(existing.fresh),
+    enabled: true, needAuthor: existing?.needAuthor ?? !existing?.author,
+    needDate: existing?.needDate ?? !existing?.published_at,
+    needImage: existing?.needImage ?? !existing?.image_url, needHeadline: !existing || Boolean(existing.fresh),
     expectedTitle: existing?.title, verifyAccess: existing?.verifyAccess, allowLocalCopyMetadata: true,
-    revalidate: existing?.revalidate, admissionDates: existing?.admissionRecheck,
+    revalidate: existing?.revalidate,
   });
   const publisher = verifiedPublisherName(source, metadata.publisher);
   const headlinePublisher = /^(?:discovered-publisher-|manual-)/.test(source.source_key)
@@ -84,6 +86,10 @@ export async function resolvePublisherHeadMetadata(article: string | PublisherAr
     author: metadata.restriction || technicalByline ? null : normaliseArticleAuthorForStorage(author, publisher ?? source.name),
     published_at: publisherPublicationDate(metadata.publishedAt),
     image_url: metadata.previewUrl, image_error: metadata.previewError,
+    image_platform_provenance: metadata.previewProvenance,
+    published_at_error: metadata.publishedAtConflict ? 'publication_date_conflict'
+      : metadata.publishedAt ? null : metadata.publishedAtInvalid ? 'publication_date_invalid'
+        : existing?.published_at ? null : 'publication_date_missing',
     checked_at: metadata.checkedAt, partial_failure: metadata.partialFailure,
     recovered: metadata.recovered, published_at_conflict: metadata.publishedAtConflict,
     identity_diagnostic: metadata.identityDiagnostic,
@@ -107,6 +113,8 @@ export type PublisherMetadata = {
   published_at: string | null;
   image_url: string | null;
   image_error: string | null;
+  image_platform_provenance?: string | null;
+  published_at_error?: string | null;
   checked_at: string;
   explicit_headline?: string | null;
   verified_headline?: string | null;
@@ -127,12 +135,14 @@ export function publisherRssMetadata(canonicalUrl: string, publisher: string,
   checkedAt: string): PublisherMetadata | null {
   const item = articles.find(article => article.canonical_url === canonicalUrl);
   if (!item) return null;
+  const publishedAt = publisherPublicationDate(item.published_at);
   return {
     publisher, title: normaliseMetadataText(item.title),
     ...(protectedHeadline(item.title) ? { publisher_restriction: 2 as const } : {}),
     explicit_headline: normaliseMetadataText(item.title), compact_title: null,
     author: normaliseArticleAuthorForStorage(item.author, publisher),
-    published_at: publisherPublicationDate(item.published_at), image_url: item.preview_url,
+    published_at: publishedAt, image_url: item.preview_url,
+    ...(!publishedAt && { published_at_error: 'publication_date_missing' }),
     image_error: item.preview_url ? null : 'preview_image_metadata_missing',
     checked_at: checkedAt,
   };
@@ -172,13 +182,15 @@ export async function resolvePublisherMetadata(db: D1Database, articleId: number
     if (!first && failed) throw new ScanError('metadata_rss_unavailable');
     if (!first) return null;
     const image = matches.find(item => item.image_url)?.image_url ?? null;
-    const agree = (field: 'author' | 'published_at') => {
-      const values = [...new Set(matches.map(item => item[field]).filter(Boolean))];
-      return values.length === 1 ? values[0] ?? null : null;
-    };
+    const authors = [...new Set(matches.map(item => item.author).filter(Boolean))];
+    const publication = publicationEvidence(matches.map(item => item.published_at));
     return { ...first, first_party_listing: true,
       ...(matches.some(item => item.publisher_restriction) ? { publisher_restriction: 2 as const } : {}),
-      author: agree('author'), published_at: agree('published_at'),
+      author: authors.length === 1 ? authors[0] ?? null : null,
+      published_at: publisherPublicationDate(publication.publishedAt ?? null),
+      published_at_conflict: publication.publishedAtConflict,
+      published_at_error: publication.publishedAtConflict ? 'publication_date_conflict'
+        : publication.publishedAt ? null : first.published_at_error,
       image_url: image, image_error: image ? null : first.image_error, partial_failure: failed };
   };
 
@@ -207,7 +219,8 @@ export async function resolvePublisherMetadata(db: D1Database, articleId: number
         metadata.partial_failure = true;
       }
     }
-    return { ...metadata, published_at_conflict };
+    return { ...metadata, published_at_conflict,
+      published_at_error: metadata.published_at ? null : metadata.published_at_error };
   } catch (error) {
     if (existing?.verifyAccess || source.source_key !== 'sky-news' || !(error instanceof ScanError) ||
         error.code !== 'article_head_http_403') throw error;

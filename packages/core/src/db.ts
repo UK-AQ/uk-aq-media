@@ -15,6 +15,7 @@ export interface DiscoveredArticle {
   categories: string[];
   title_context: string | null;
   preview_url: string | null;
+  image_platform_provenance?: string | null;
   display_title: string | null;
   display_title_origin: 'publisher' | null;
   preview_metadata_checked_at: string | null;
