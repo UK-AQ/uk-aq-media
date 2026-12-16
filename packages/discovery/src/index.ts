@@ -134,6 +134,7 @@ export type { ArticleHeadMetadata } from './article-head-metadata';
 export {
   configuredGuardianRouteKeys, discoverGuardianCurrentRssImageView,
   discoverGuardianPreviewForArticle, GUARDIAN_RSS_HOST, GUARDIAN_ROUTES, GUARDIAN_RSS_MAX_ITEMS_PER_ROUTE,
+  GUARDIAN_IMAGE_RECOVERY_ROUTES,
   guardianPreviewForArticleFromFeed,
   guardianRssImageViewFromFeeds, parseGuardianFeed, recoverGuardianRssImage, scheduledGuardianRouteKeys,
   selectGuardianPreviewCandidate, storedGuardianRssRoutes,

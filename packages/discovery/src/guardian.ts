@@ -140,7 +140,15 @@ export const GUARDIAN_ROUTES = [
   { route_key: 'gwyntopham', url: 'https://www.theguardian.com/profile/gwyntopham/rss', kind: 'filtered' },
 ] as const;
 
-export type GuardianRouteKey = typeof GUARDIAN_ROUTES[number]['route_key'];
+// Recovery-only feeds are deliberately separate from the scheduled discovery catalogue.
+// These fixed first-party RSS routes do not change source policy or discovery configuration.
+export const GUARDIAN_IMAGE_RECOVERY_ROUTES = [
+  { route_key: 'guardian-australia-news', url: 'https://www.theguardian.com/australia-news/rss' },
+  { route_key: 'guardian-lisa-cox', url: 'https://www.theguardian.com/profile/lisa-cox/rss' },
+] as const;
+
+export type GuardianRouteKey = typeof GUARDIAN_ROUTES[number]['route_key'] |
+  typeof GUARDIAN_IMAGE_RECOVERY_ROUTES[number]['route_key'];
 export type GuardianRouteKind = typeof GUARDIAN_ROUTES[number]['kind'];
 export const GUARDIAN_RSS_HOST = 'https://www.theguardian.com';
 export const GUARDIAN_RSS_MAX_ITEMS_PER_ROUTE = 10;
@@ -210,6 +218,18 @@ async function configuredGuardianFeed(source: Source, routeKey: string, fetcher:
   };
 }
 
+async function guardianImageRecoveryFeed(source: Source, routeKey: GuardianRouteKey,
+  fetcher: typeof fetch = fetch): Promise<{ xml: string; max_items: number }> {
+  const recovery = GUARDIAN_IMAGE_RECOVERY_ROUTES.find(route => route.route_key === routeKey);
+  if (!recovery) return configuredGuardianFeed(source, routeKey, fetcher);
+  if (!source.enabled || !configuredGuardianRouteKeys(source).length ||
+      !publisherHttpsUrl(recovery.url, source.canonical_domain)) {
+    throw new ScanError('guardian_route_config_mismatch');
+  }
+  return { xml: await readRssFeed(recovery.url, 'guardian', undefined, fetcher),
+    max_items: GUARDIAN_RSS_MAX_ITEMS_PER_ROUTE };
+}
+
 type MutableGuardianRssArticleEvidence = {
   route_keys: Set<GuardianRouteKey>;
   candidates: Map<string, {
@@ -219,7 +239,7 @@ type MutableGuardianRssArticleEvidence = {
   route_proposals: Map<GuardianRouteKey, GuardianPreviewCandidate>;
 };
 
-const guardianRouteOrder = new Map(GUARDIAN_ROUTES.map((route, index) =>
+const guardianRouteOrder = new Map([...GUARDIAN_ROUTES, ...GUARDIAN_IMAGE_RECOVERY_ROUTES].map((route, index) =>
   [route.route_key, index]));
 
 function orderedRouteKeys(keys: Iterable<GuardianRouteKey>): GuardianRouteKey[] {
@@ -322,10 +342,11 @@ export async function discoverGuardianCurrentRssImageView(
   if (routeKeys.length !== GUARDIAN_ROUTES.length) {
     throw new ScanError('guardian_route_config_mismatch');
   }
-  const feeds = await Promise.all(routeKeys.map(async routeKey => {
-    const feed = await configuredGuardianFeed(source, routeKey);
-    return { route_key: routeKey, ...feed };
-  }));
+  const feeds = await Promise.all([...routeKeys, ...GUARDIAN_IMAGE_RECOVERY_ROUTES.map(route => route.route_key)]
+    .map(async routeKey => {
+      const feed = await guardianImageRecoveryFeed(source, routeKey);
+      return { route_key: routeKey, ...feed };
+    }));
   return guardianRssImageViewFromFeeds(source, feeds);
 }
 
@@ -344,7 +365,13 @@ export async function recoverGuardianRssImage(source: Source, canonicalUrl: stri
   fetcher: typeof fetch = fetch): Promise<GuardianRssRecovery> {
   const configured = configuredGuardianRouteKeys(source);
   if (!source.enabled || !configured.length) throw new ScanError('guardian_route_config_mismatch');
-  const preferred = configured.find(route => route === preferredRoute);
+  const recoveryKeys = GUARDIAN_IMAGE_RECOVERY_ROUTES.map(route => route.route_key);
+  const preferred = [...configured, ...recoveryKeys].find(route => route === preferredRoute);
+  const section = new URL(canonicalUrl).pathname.split('/')[1];
+  const sectionRoute = configured.find(route => route === 'guardian-' + section);
+  const targeted: GuardianRouteKey[] = section === 'australia-news'
+    ? ['guardian-australia-news', 'guardian-lisa-cox']
+    : sectionRoute ? [sectionRoute] : [];
   if (preferredRoute && !preferred) throw new HttpError(400, 'invalid_guardian_route_key');
   // Share one deadline across feed batches, leaving time for the caller's D1 checks.
   const deadline = AbortSignal.timeout(22_000);
@@ -354,23 +381,28 @@ export async function recoverGuardianRssImage(source: Source, canonicalUrl: stri
   const feeds: GuardianImageFeed[] = [];
   const read = async (route: GuardianRouteKey): Promise<GuardianImageFeed | null> => {
     if (deadline.aborted) return null;
-    try { return parseGuardianImageFeed({ route_key: route, ...await configuredGuardianFeed(source, route, boundedFetch) }); }
+    try { return parseGuardianImageFeed({ route_key: route, ...await guardianImageRecoveryFeed(source, route, boundedFetch) }); }
     catch { return null; }
   };
-  if (preferred) {
-    const feed = await read(preferred);
+  const firstRoutes = [...new Set<GuardianRouteKey>([
+    ...(preferred ? [preferred] : []),
+    ...(!currentImageUrl ? targeted : []),
+  ])];
+  for (const firstRoute of firstRoutes) {
+    const feed = await read(firstRoute);
     if (feed) {
       const match = guardianRssImageView(source, [feed]).articles.get(canonicalUrl);
       if (match?.proposed) return { article_found: true, proposed: match.proposed,
         current: match.candidates.find(candidate => candidate.url === currentImageUrl) ?? null,
-        route_key: preferred, routes_checked: [preferred], routes_unavailable: [], reason: null };
+        route_key: firstRoute, routes_checked: [...feeds.map(item => item.route_key), firstRoute],
+        routes_unavailable: [...routesUnavailable], reason: null };
       feeds.push(feed);
     } else {
-      routesUnavailable.push(preferred);
+      routesUnavailable.push(firstRoute);
     }
   }
 
-  const remaining = configured.filter(route => route !== preferred);
+  const remaining = [...configured, ...recoveryKeys].filter(route => !firstRoutes.includes(route));
   for (let i = 0; i < remaining.length; i += 4) {
     const routes = remaining.slice(i, i + 4);
     const batch = await Promise.all(routes.map(read));

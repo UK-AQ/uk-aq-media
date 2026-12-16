@@ -1,14 +1,14 @@
 import { HttpError, loadSource, type Status } from '@uk-aq-media/core';
 import {
-  discoverGuardianCurrentRssImageView,
-  GUARDIAN_ROUTES, GUARDIAN_RSS_MAX_ITEMS_PER_ROUTE,
+  discoverGuardianCurrentRssImageView, metadataEditProtectedSql,
+  GUARDIAN_ROUTES, GUARDIAN_IMAGE_RECOVERY_ROUTES, GUARDIAN_RSS_MAX_ITEMS_PER_ROUTE,
   type GuardianPreviewCandidate,
   type GuardianRssArticleImageEvidence,
   type GuardianRssImageView,
   type GuardianRouteKey,
 } from '@uk-aq-media/discovery';
 
-const MAX_GUARDIAN_RSS_ARTICLES = GUARDIAN_ROUTES.length * GUARDIAN_RSS_MAX_ITEMS_PER_ROUTE;
+const MAX_GUARDIAN_RSS_ARTICLES = (GUARDIAN_ROUTES.length + GUARDIAN_IMAGE_RECOVERY_ROUTES.length) * GUARDIAN_RSS_MAX_ITEMS_PER_ROUTE;
 const D1_URL_QUERY_CHUNK = 50;
 const REPAIR_TOKEN_VERSION = 'guardian-image-repair-v1';
 
@@ -197,7 +197,8 @@ async function loadMatchingGuardianRows(db: D1Database,
   view: GuardianRssImageView): Promise<{ rows: GuardianImageRepairRow[]; totals: GuardianRowCounts }> {
   const urls = [...view.articles.keys()];
   const countsPromise = db.prepare(`SELECT count(*) AS total_existing_guardian_rows,
-      coalesce(sum(CASE WHEN image_policy = 'remote_preview' THEN 1 ELSE 0 END), 0)
+      coalesce(sum(CASE WHEN image_policy = 'remote_preview'
+        AND NOT ${metadataEditProtectedSql('media_articles.id', 'image')} THEN 1 ELSE 0 END), 0)
         AS eligible_remote_preview_rows
     FROM media_articles WHERE source_key = 'the-guardian'`).first<GuardianRowCounts>();
   const rowPromises: Array<Promise<D1Result<GuardianImageRepairRow>>> = [];
@@ -206,7 +207,8 @@ async function loadMatchingGuardianRows(db: D1Database,
     const placeholders = chunk.map(() => '?').join(', ');
     rowPromises.push(db.prepare(`SELECT id, canonical_url, title, status, og_image_url
       FROM media_articles WHERE source_key = 'the-guardian'
-        AND image_policy = 'remote_preview' AND canonical_url IN (${placeholders})
+        AND image_policy = 'remote_preview' AND NOT ${metadataEditProtectedSql('media_articles.id', 'image')}
+        AND canonical_url IN (${placeholders})
       ORDER BY id`).bind(...chunk).all<GuardianImageRepairRow>());
   }
   const [totals, ...rowResults] = await Promise.all([countsPromise, ...rowPromises]);
@@ -248,6 +250,7 @@ export async function applyGuardianImageRepairPlan(db: D1Database,
     SET og_image_url = (SELECT proposed FROM repairs WHERE repairs.id = media_articles.id),
       preview_metadata_checked_at = ?, updated_at = ?
     WHERE source_key = 'the-guardian' AND image_policy = 'remote_preview'
+      AND NOT ${metadataEditProtectedSql('media_articles.id', 'image')}
       AND EXISTS (
         SELECT 1 FROM repairs WHERE repairs.id = media_articles.id
           AND media_articles.og_image_url IS repairs.expected
