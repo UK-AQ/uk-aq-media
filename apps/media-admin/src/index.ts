@@ -9,7 +9,7 @@ import { wakeNewsEmailOutbox, ArticleStatus, bearerMatches, boundedLimit, HttpEr
   type Status } from '@uk-aq-media/core';
 import {
   admissionDiagnostics, admissionApprovalSql, admissionOpenSql, articleAdmission, articleAdmissions,
-  GUARDIAN_RSS_HOST, recoverGuardianRssImage, type GuardianPreviewCandidate, type GuardianRssRecovery,
+  GUARDIAN_RSS_HOST, metadataEditProtectedSql, recoverGuardianRssImage, type GuardianPreviewCandidate, type GuardianRssRecovery,
 } from '@uk-aq-media/discovery';
 import {
   D1DisplayTitleNeuronLedger, LocalRequestBudget, WorkersAiDisplayTitleProvider,
@@ -148,6 +148,7 @@ type GuardianImageRow = {
   og_image_url: string | null;
   image_policy: string;
   preview_metadata_checked_at: string | null;
+  protected_image: number;
 };
 
 export type AiUsageRow = {
@@ -472,7 +473,8 @@ function presentGuardianImageCandidate(candidate: GuardianPreviewCandidate | nul
 
 async function guardianImageRow(db: D1Database, id: number): Promise<GuardianImageRow> {
   const row = await db.prepare(`SELECT a.id, a.source_key, a.canonical_url, a.original_url, a.title, a.status,
-      a.revision, a.og_image_url, a.image_policy, a.preview_metadata_checked_at, s.updated_at AS source_updated_at
+      a.revision, a.og_image_url, a.image_policy, a.preview_metadata_checked_at, s.updated_at AS source_updated_at,
+      ${metadataEditProtectedSql('a.id', 'image')} AS protected_image
     FROM media_articles a JOIN media_sources s ON s.source_key = a.source_key AND s.retired_at IS NULL
     WHERE a.id = ?`).bind(id).first<GuardianImageRow>();
   if (!row) throw new HttpError(404, 'article_not_found');
@@ -542,6 +544,7 @@ async function previewGuardianImageRefresh(request: Request, db: D1Database,
   const row = await guardianImageRow(db, id);
   const hold = await articleAdmission(db, id);
   if (hold && row.status === 'pending') return json({ admission_hold: hold });
+  if (row.protected_image) throw new HttpError(409, 'publisher_image_manually_protected');
   const preferred = parsed.data.route_key ?? null;
   const lookup = await guardianImageRefreshProposal(db, row, preferred);
   return json({ refresh: guardianImageRefreshView(row, lookup, preferred) });
@@ -569,6 +572,7 @@ async function applyGuardianImageRefresh(request: Request, db: D1Database,
   };
   const row = await guardianImageRow(db, id);
   if (await replay()) return json({ changed: true });
+  if (row.protected_image) throw new HttpError(409, 'publisher_image_manually_protected');
   if (input.expected_revision !== undefined && row.revision !== input.expected_revision) {
     throw new HttpError(409, 'article_revision_changed');
   }
@@ -593,7 +597,7 @@ async function applyGuardianImageRefresh(request: Request, db: D1Database,
     db.prepare(`UPDATE media_articles SET og_image_url = ?, preview_metadata_checked_at = ?,
       updated_at = ?, revision = revision + 1, mutation_key = ?
       WHERE id = ? AND revision = ? AND source_key = 'the-guardian' AND image_policy = 'remote_preview'
-        AND og_image_url IS ?
+        AND og_image_url IS ? AND NOT ${metadataEditProtectedSql('media_articles.id', 'image')}
         AND EXISTS (SELECT 1 FROM media_sources s WHERE s.source_key = 'the-guardian'
           AND s.retired_at IS NULL AND s.enabled = 1 AND s.image_policy = 'remote_preview' AND s.updated_at = ?)
         AND NOT EXISTS (SELECT 1 FROM media_article_events WHERE event_key = ?)
