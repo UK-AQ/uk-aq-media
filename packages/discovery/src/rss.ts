@@ -24,9 +24,11 @@ export interface FeedRetryAfter {
   value: string | null;
   state: 'missing' | 'invalid' | 'expired' | 'valid' | 'capped';
   delay_seconds: number | null;
+  publisher_not_before?: string | null;
 }
 export interface FeedFailureDiagnostics {
   http_status: number | null;
+  request_host: string | null;
   request_duration_ms: number;
   failure_stage: 'fetch_request' | 'http_response' | 'feed_stream_read';
   failure_kind: 'http' | 'timeout' | 'network' | 'validation';
@@ -40,11 +42,14 @@ export interface FeedFailureDiagnostics {
 export interface ScanRetry {
   delaySeconds: number;
   notBefore: string;
+  publisherNotBefore?: string;
   reason: 'retry_after' | 'backoff';
 }
 export interface ScanErrorDetails {
   feed?: FeedFailureDiagnostics;
   retry?: ScanRetry;
+  request_host?: string;
+  rejected_host?: string;
   run_id?: string;
   recorded_validation_failure?: true;
 }
@@ -55,8 +60,8 @@ export class ScanError extends Error {
 }
 
 export function feedRetryAfter(value: string | null, now = Date.now()): FeedRetryAfter {
-  if (value === null) return { value: null, state: 'missing', delay_seconds: null };
-  if (value.length > 64) return { value: null, state: 'invalid', delay_seconds: null };
+  if (value === null) return { value: null, state: 'missing', delay_seconds: null, publisher_not_before: null };
+  if (value.length > 64) return { value: null, state: 'invalid', delay_seconds: null, publisher_not_before: null };
   const raw = value.trim();
   // Date.parse alone also accepts negative numbers and other non-HTTP dates.
   // Accept the three HTTP-date wire formats, as well as integer delta-seconds.
@@ -70,12 +75,44 @@ export function feedRetryAfter(value: string | null, now = Date.now()): FeedRetr
   const dateMs = Number.isFinite(parsedDateMs) &&
     new Date(parsedDateMs).getUTCDate() === Number(/\d+/.exec(raw)?.[0]) ? parsedDateMs : NaN;
   if (Number.isFinite(dateMs) && dateMs <= now) {
-    return { value: raw, state: 'expired', delay_seconds: null };
+    return { value: raw, state: 'expired', delay_seconds: null, publisher_not_before: null };
   }
-  const seconds = /^\d+$/.test(raw) ? Number(raw) : Math.ceil((dateMs - now) / 1000);
-  if (!Number.isFinite(seconds)) return { value: null, state: 'invalid', delay_seconds: null };
+  const deltaSeconds = /^\d+$/.test(raw);
+  const seconds = deltaSeconds ? Number(raw) : Math.ceil((dateMs - now) / 1000);
+  if (!Number.isSafeInteger(seconds) || seconds < 0) {
+    return { value: null, state: 'invalid', delay_seconds: null, publisher_not_before: null };
+  }
+  const deadlineMs = deltaSeconds ? now + seconds * 1000 : dateMs;
+  const deadline = new Date(deadlineMs);
+  if (!Number.isFinite(deadline.getTime())) {
+    return { value: null, state: 'invalid', delay_seconds: null, publisher_not_before: null };
+  }
   return { value: raw, state: seconds > MAX_FEED_RETRY_SECONDS ? 'capped' : 'valid',
-    delay_seconds: Math.min(seconds, MAX_FEED_RETRY_SECONDS) };
+    delay_seconds: Math.min(seconds, MAX_FEED_RETRY_SECONDS),
+    publisher_not_before: deadline.toISOString() };
+}
+
+export function scanRetryFromHttpResponse(response: Response, default429Seconds = 900,
+  now = Date.now()): ScanRetry | undefined {
+  const retryAfter = feedRetryAfter(response.headers.get('Retry-After'), now);
+  if (retryAfter.delay_seconds !== null) {
+    const delaySeconds = Math.min(MAX_FEED_RETRY_SECONDS, Math.max(60, retryAfter.delay_seconds));
+    return {
+      delaySeconds,
+      notBefore: new Date(now + delaySeconds * 1000).toISOString(),
+      ...(retryAfter.publisher_not_before && { publisherNotBefore: retryAfter.publisher_not_before }),
+      reason: 'retry_after',
+    };
+  }
+  if (response.status === 429) {
+    return {
+      delaySeconds: default429Seconds,
+      notBefore: new Date(now + default429Seconds * 1000).toISOString(),
+      publisherNotBefore: new Date(now + default429Seconds * 1000).toISOString(),
+      reason: 'backoff',
+    };
+  }
+  return undefined;
 }
 
 export async function readRssFeed(url: string, adapterKey: string,
@@ -86,6 +123,8 @@ export async function readRssFeed(url: string, adapterKey: string,
   const timeout = setTimeout(() => controller.abort(), FEED_TIMEOUT_MS);
   let phase: FeedFailureDiagnostics['failure_stage'] = 'fetch_request';
   let status: number | null = null;
+  let requestHost: string | null = null;
+  let retry: ScanRetry | undefined;
   let retryAfter = feedRetryAfter(null);
   let cfRay: string | null = null;
   let bytesAtAbort: number | undefined;
@@ -95,7 +134,8 @@ export async function readRssFeed(url: string, adapterKey: string,
   };
   const request = async (requestUrl: string): Promise<Response> => {
     phase = 'fetch_request';
-    status = null; cfRay = null; retryAfter = feedRetryAfter(null);
+    status = null; cfRay = null; retryAfter = feedRetryAfter(null); retry = undefined;
+    try { requestHost = new URL(requestUrl).hostname; } catch { requestHost = null; }
     const response = await fetcher(requestUrl, {
       redirect: 'manual', signal: controller.signal,
       headers: {
@@ -106,6 +146,7 @@ export async function readRssFeed(url: string, adapterKey: string,
     phase = 'http_response';
     status = response.status;
     retryAfter = feedRetryAfter(response.headers.get('Retry-After'));
+    retry = scanRetryFromHttpResponse(response);
     const ray = response.headers.get('CF-Ray');
     cfRay = ray && /^[a-f0-9]{16,32}(?:-[a-z]{3})?$/i.test(ray) ? ray : null;
     return response;
@@ -166,7 +207,7 @@ export async function readRssFeed(url: string, adapterKey: string,
     const code = error instanceof ScanError ? error.code
       : controller.signal.aborted ? 'feed_timeout' : 'feed_fetch_failed';
     const feed: FeedFailureDiagnostics = {
-      http_status: status, request_duration_ms: Math.max(0, Date.now() - started),
+      http_status: status, request_host: requestHost, request_duration_ms: Math.max(0, Date.now() - started),
       failure_stage: phase,
       failure_kind: code === 'feed_timeout' ? 'timeout' : code === 'feed_fetch_failed'
         ? 'network' : code.startsWith('feed_http_') ? 'http' : 'validation',
@@ -178,7 +219,8 @@ export async function readRssFeed(url: string, adapterKey: string,
     };
     // No exception messages, request URLs, bodies or unrestricted HTTP headers.
     console.error(JSON.stringify({ event: `${adapterKey}_feed_fetch_error`, ...feed }));
-    throw new ScanError(code, { ...(error instanceof ScanError ? error.details : {}), feed });
+    throw new ScanError(code, { ...(error instanceof ScanError ? error.details : {}),
+      ...(retry ? { retry } : {}), ...(requestHost ? { request_host: requestHost } : {}), feed });
   } finally { clearTimeout(timeout); }
 }
 

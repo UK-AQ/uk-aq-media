@@ -1,5 +1,6 @@
 import {
-  canonicalizeUrl, canonicalUrlHash, remotePreviewUrl, SourceSchema,
+  canonicalizeUrl, canonicalUrlHash, isPublicSubstackArticleUrl, isSubstackPublisherDomain,
+  remotePreviewUrl, SourceSchema,
   type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import {
@@ -220,7 +221,9 @@ async function parseConfiguredPublisherRssFeed(xml: string, source: Source, rout
     let canonical: string;
     try { canonical = canonicalizeUrl(item.raw_url, source); }
     catch { invalid++; continue; }
-    const preview = source.image_policy === 'remote_preview' || metadataOnly && source.image_policy === 'local_copy_permitted' ? [
+    const substackArticleEvidence = !isSubstackPublisherDomain(source) || isPublicSubstackArticleUrl(canonical, source);
+    const preview = substackArticleEvidence &&
+      (source.image_policy === 'remote_preview' || metadataOnly && source.image_policy === 'local_copy_permitted') ? [
       ...item.preview_candidates.map(candidate => remotePreviewUrl(candidate.url, source)),
       item.content_encoded_preview_url,
     ].find(Boolean) ?? null : null;

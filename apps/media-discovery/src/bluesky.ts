@@ -19,7 +19,8 @@ type Publication = { id: number; article_id: number; publication_reason: string;
   next_attempt_at: string | null; unconfirmed_dispatch_at: string | null };
 type Article = { canonical_url: string; original_url: string; title: string;
   publisher: string; og_image_url: string | null; image_policy: string; source_key: string;
-  canonical_domain: string; source_image_policy: Source['image_policy']; social_handle: string | null;
+  canonical_domain: string; source_image_policy: Source['image_policy'];
+  source_content_fetch_policy?: Source['content_fetch_policy']; social_handle: string | null;
   social_did: string | null; id: number; revision: number;
   image_platform_provenance?: string | null;
   local_image_object_key: string | null; local_image_source_url: string | null;
@@ -47,8 +48,8 @@ export function thumbnailFetchDiagnostic(
 ): { code: string; transient: boolean } | null {
   if (failure === 'redirect') return { code: 'thumbnail_redirect_rejected', transient: false };
   if (failure === 'timeout') return { code: 'thumbnail_timeout', transient: true };
-  if (failure === 'failed') return { code: 'thumbnail_network_failed', transient: true };
   if (httpStatus !== null) return { code: `thumbnail_http_${httpStatus}`, transient: true };
+  if (failure === 'failed') return { code: 'thumbnail_network_failed', transient: true };
   return null;
 }
 
@@ -71,6 +72,7 @@ async function loadExternalCardText(db: D1Database, article: Article, log?: Publ
       source_key: article.source_key,
       canonical_domain: article.canonical_domain,
       image_policy: article.source_image_policy,
+      content_fetch_policy: article.source_content_fetch_policy ?? 'discovery_metadata_only',
     }, url => requirePublisherDomainAllowed(db, url), { cardTextOnly: true });
     log?.('external_card_metadata_finished', { outcome: metadata.restriction ? 'restricted' : 'read' });
     return externalCardText(article.title, metadata);
@@ -273,9 +275,14 @@ export async function loadThumbnail(env: MediaDiscoveryEnv,
     const fetched = await fetchRemotePreviewImage(article.og_image_url, article, controller.signal, fetch,
       url => requirePublisherDomainAllowed(env.MEDIA_DB, url));
     const diagnostic = thumbnailFetchDiagnostic(fetched.failure,
-      fetched.response && !fetched.response.ok ? fetched.response.status : null);
+      fetched.response && !fetched.response.ok ? fetched.response.status
+        : fetched.failure === 'failed' ? fetched.upstreamStatus ?? null : null);
     if (diagnostic) {
-      if (fetched.failure === 'redirect') log?.('thumbnail_redirect_rejected', { reason: fetched.reason ?? 'redirect_rejected' });
+      if (fetched.failure === 'redirect') log?.('thumbnail_redirect_rejected', { reason: fetched.reasonCode ?? 'redirect_rejected' });
+      else if (fetched.failure !== null && fetched.reasonCode) log?.('thumbnail_fetch_failure', {
+        reason: fetched.reasonCode,
+        ...(fetched.upstreamStatus !== undefined ? { upstream_status: fetched.upstreamStatus } : {}),
+      });
       await fetched.response?.body?.cancel();
       throw new PublicationError(diagnostic.code, diagnostic.transient);
     }
@@ -562,7 +569,8 @@ export async function consumeBluesky(message: Message<unknown>, env: MediaDiscov
   try {
     const article = await env.MEDIA_DB.prepare(`SELECT a.id, a.revision, a.canonical_url, a.original_url, a.title,
       a.publisher, a.og_image_url, a.image_platform_provenance, a.image_policy, a.source_key, s.canonical_domain,
-      s.image_policy AS source_image_policy, social.handle AS social_handle,
+      s.image_policy AS source_image_policy, s.content_fetch_policy AS source_content_fetch_policy,
+      social.handle AS social_handle,
       social.account_did AS social_did, li.object_key AS local_image_object_key,
       li.source_image_url AS local_image_source_url,
       li.content_type AS local_image_content_type FROM media_articles a

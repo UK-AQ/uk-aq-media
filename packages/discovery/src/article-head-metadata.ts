@@ -1,5 +1,6 @@
 import {
-  canonicalizeUrl, HttpError, isPublisherTenantImageCdnUrl, normaliseArticleAuthorForStorage,
+  canonicalizeUrl, HttpError, imageDomainCheckTargets, isAolPublisherDomain, isPublicSubstackArticleUrl, isPublisherTenantImageCdnUrl,
+  isSubstackInboxUrl, isSubstackPublisherDomain, normaliseArticleAuthorForStorage,
   imagePlatformSiteId, inspectPreviewImageUrl, previewImageProvenance, publisherDomains,
   publisherHttpsUrl, requiresImageDomainCheck, type ImagePlatformTenants,
   type DiscoveredArticle, type Source,
@@ -671,6 +672,7 @@ export type ArticleHeadMetadata = {
   articleType?: boolean;
   privateContent?: boolean;
   publicArticle?: boolean;
+  articleIdentityVerified?: boolean;
   accessIdentityVerified?: boolean;
   identityDiagnostic?: MetadataIdentityDiagnostic;
 };
@@ -789,6 +791,8 @@ function inspectArticleHead(html: string, finalUrl?: string, article?: ArticleId
       ? { publishedAtInvalid: true } : {}),
     ...(collectPlatform && article && identity.unscoped ? { platformTenants: platformTenants(htmlHead, markup, article.source, identity) } : {}),
     ...(identity.diagnostic ? { identityDiagnostic: identity.diagnostic } : {}),
+    ...(identity.unscoped && (identity.declared || identity.structured)
+      ? { articleIdentityVerified: true } : {}),
     ...(title('og:type')?.toLowerCase() === 'article' ? { articleType: true } : {}),
     ...(structured.privateContent ? { privateContent: true } : {}),
     ogImage: identity.social ? metadata.get('og:image') ?? metadata.get('og:image:secure_url') ?? null : null,
@@ -893,6 +897,7 @@ function extractMarkedPublisherMetadata(html: string, url: string, inspection: H
     ...head,
     explicitHeadline: publicEvidence?.headline ?? visible.explicitHeadline ?? marked.explicitHeadline ?? head.explicitHeadline,
     verifiedHeadline, restriction, publicArticle: Boolean(publicEvidence),
+    articleIdentityVerified: Boolean(head.articleIdentityVerified || unscoped && marked.declaredScope),
     ...(marked.rejectedScope ? { identityDiagnostic: 'metadata_identity_conflict' } : {}),
     ...(verifyAccess ? {
       accessIdentityVerified: unscoped && Boolean(identity.declared || identity.structured || marked.declaredScope),
@@ -912,14 +917,22 @@ type VisibleOptions = { enabled: true; needAuthor: boolean; needDate: boolean;
 
 function publisherPreviewSelection(metadata: ArticleHeadMetadata, url: string,
   source: Pick<Source, 'source_key' | 'canonical_domain'>) {
+  if (isSubstackPublisherDomain(source) && (!isPublicSubstackArticleUrl(url, source) ||
+      !metadata.articleIdentityVerified)) {
+    return { url: null, reason: 'invalid_preview_image_host', rejectedHost: 'substackcdn.com' };
+  }
   let reason: string | null = null;
+  let rejectedHost: string | null = null;
   for (const candidate of [metadata.ogImage, metadata.twitterImage, ...(metadata.structuredImages ?? [])]) {
     if (!candidate) continue;
     const checked = inspectPreviewImageUrl(decodeHtmlEntities(candidate).trim(), source, url, metadata.platformTenants);
-    if (checked.url) return { url: checked.url, reason: null };
-    reason ??= checked.reason ?? null;
+    if (checked.url) return { url: checked.url, reason: null, rejectedHost: null };
+    if (!reason) {
+      reason = checked.reason ?? null;
+      rejectedHost = checked.rejectedHost ?? null;
+    }
   }
-  return { url: null, reason };
+  return { url: null, reason, rejectedHost };
 }
 
 export function previewImageFromPublisherMetadata(metadata: ArticleHeadMetadata, url: string,
@@ -931,6 +944,8 @@ function visiblePublisherImage(html: string, url: string, source: Pick<Source,
   'source_key' | 'canonical_domain' | 'image_policy'>,
   inspected: Pick<ReturnType<typeof extractMarkedPublisherMetadata>, 'imageScope' | 'hasArticleScope' | 'unscopedImages'> & { metadata: ArticleHeadMetadata }) {
   const previewSource = { ...source, platformTenants: inspected.metadata.platformTenants };
+  if (isSubstackPublisherDomain(source) && (!isPublicSubstackArticleUrl(url, source) ||
+      !inspected.metadata.articleIdentityVerified)) return null;
   if (!inspected.unscopedImages) return null;
   if (inspected.imageScope) {
     // Serializing the scope drops its ancestors. Apply their exclusions first.
@@ -1070,10 +1085,11 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
 }
 
 export async function fetchArticleHeadMetadata(article: string | PublisherArticleMetadataTarget,
-  source: Pick<Source, 'source_key' | 'canonical_domain' | 'image_policy'>,
+  source: Pick<Source, 'source_key' | 'canonical_domain' | 'image_policy' | 'content_fetch_policy'>,
   requireAllowedUrl?: (url: string) => Promise<void>, options?: VisibleOptions | { cardTextOnly: true }):
   Promise<ArticleHeadMetadata & { previewUrl: string | null; previewError: string | null;
-    checkedAt: string; partialFailure: boolean; recovered: boolean; previewProvenance?: string | null }> {
+    checkedAt: string; partialFailure: boolean; recovered: boolean; previewProvenance?: string | null;
+    imageRequestHost?: string; imageRejectedHost?: string | null }> {
   const cardTextOnly = Boolean(options && 'cardTextOnly' in options);
   const visibleOptions = options && 'enabled' in options ? options : undefined;
   // The shared editorial/discovery resolver opts in. Legacy consumers retain
@@ -1081,6 +1097,10 @@ export async function fetchArticleHeadMetadata(article: string | PublisherArticl
   if ((source.image_policy !== 'remote_preview' &&
       !(source.image_policy === 'local_copy_permitted' && visibleOptions?.allowLocalCopyMetadata)) ||
       ['the-guardian', 'openaq', 'global-action-plan'].includes(source.source_key)) {
+    throw new ScanError('article_head_not_permitted');
+  }
+  // AOL's source-specific restriction applies to presentation-head acquisition too.
+  if (isAolPublisherDomain(source)) {
     throw new ScanError('article_head_not_permitted');
   }
   let target: PublisherArticleMetadataTarget;
@@ -1093,6 +1113,8 @@ export async function fetchArticleHeadMetadata(article: string | PublisherArticl
   } else {
     target = article;
   }
+  if (isSubstackInboxUrl(target.canonical_url, source) ||
+      isSubstackInboxUrl(target.original_url, source)) throw new ScanError('article_head_not_permitted');
   return fetchPublisherArticleMetadata(target, source, async (response, requestUrl, signal, route, requestedUrl,
     onReadComplete) => {
     const recovered = route === 'prohibited_redirect';
@@ -1108,9 +1130,11 @@ export async function fetchArticleHeadMetadata(article: string | PublisherArticl
     onReadComplete?.();
     if (metadata.restriction || cardTextOnly) return { ...metadata, previewUrl: null,
       previewError: metadata.restriction ? 'publisher_restriction' : null,
-      checkedAt: new Date().toISOString(), partialFailure, recovered };
+      checkedAt: new Date().toISOString(), partialFailure, recovered,
+      imageRequestHost: new URL(requestUrl).hostname, imageRejectedHost: null };
     const selected = publisherPreviewSelection(metadata, requestUrl, source);
     let preview = selected.url ?? visibleImage;
+    let previewRejectedHost = selected.rejectedHost;
     let tenants = metadata.platformTenants;
     const identitySafe = !metadata.identityDiagnostic || metadata.identityDiagnostic === 'metadata_identity_slash_verified';
     if (!preview && !options && !route && identitySafe) {
@@ -1136,17 +1160,26 @@ export async function fetchArticleHeadMetadata(article: string | PublisherArticl
       } catch { /* Publisher-specific visible image is optional. */ }
     }
     if (preview && requiresImageDomainCheck(preview) && requireAllowedUrl) {
-      try { await requireAllowedUrl(preview); }
+      let blockedTarget = preview;
+      try {
+        for (const target of imageDomainCheckTargets(preview)) {
+          blockedTarget = target;
+          await requireAllowedUrl(target);
+        }
+      }
       catch (error) {
         if (!(error instanceof HttpError) || !error.message.startsWith('publisher_domain_blocked:')) throw error;
         return { ...metadata, previewUrl: null, previewError: 'preview_image_domain_blocked',
-          checkedAt: new Date().toISOString(), partialFailure, recovered };
+          checkedAt: new Date().toISOString(), partialFailure, recovered,
+          imageRequestHost: new URL(requestUrl).hostname,
+          imageRejectedHost: new URL(blockedTarget).hostname };
       }
     }
     const previewError = preview ? null : selected.reason ?? (identitySafe ? 'preview_image_metadata_missing' : null);
     return { ...metadata, previewUrl: preview, previewError,
       previewProvenance: previewImageProvenance(preview, source, tenants),
-      checkedAt: new Date().toISOString(), partialFailure, recovered };
+      checkedAt: new Date().toISOString(), partialFailure, recovered,
+      imageRequestHost: new URL(requestUrl).hostname, imageRejectedHost: previewRejectedHost };
   }, { requireAllowedUrl, revalidate: visibleOptions?.revalidate,
     verifyLabourHomePreferred: metadata => ({
       identity_verified: Boolean(!metadata.identityDiagnostic && metadata.accessIdentityVerified),

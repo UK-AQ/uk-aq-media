@@ -45,6 +45,7 @@ import {
 import { mediaDeterministicRelevanceFilter } from './relevance';
 import { ScanError, type FeedFailureDiagnostics, type ScanRetry } from './rss';
 import { isDeterministicPublisherRssFailure, isPublisherRssWork, publisherRssRetry } from './publisher-rss-retry';
+import { persistPublisherRetryCooldown } from './publisher-retry-gate';
 import {
   persistArticle, persistDiscoveryEvidence, persistPossibleDuplicateHold,
   publicationAuthorRule,
@@ -87,6 +88,12 @@ export type DiscoveryMessage = z.infer<typeof DiscoveryMessageSchema>;
 export { selectMetadataRepair } from './article-metadata-work';
 export { ScanError } from './rss';
 export { configuredNewsIndexRoute, NEWS_INDEX_SOURCE_KEYS, newsIndexSourceMatches } from './news-index';
+export { recoverIqairNewsroomImage } from './iqair-newsroom-image';
+export {
+  acquirePublisherRetryGate, releasePublisherRetryGate, readPublisherRetryCooldowns,
+  withPublisherRetryGate,
+} from './publisher-retry-gate';
+export { boundedImageDiagnosticJson, classifyImageDiagnostic, safeDiagnosticHostname } from './image-diagnostics';
 export { isDeterministicPublisherRssFailure, isPublisherRssWork, isTransientPublisherRssFailure,
   publisherRssCooldowns, publisherRssDeliveryGate } from './publisher-rss-retry';
 export { OPENAQ_ROUTE_KEY, OPENAQ_SOURCE_KEY, OPENAQ_POLL_INTERVAL_MS,
@@ -872,6 +879,13 @@ export async function runSourceScan(db: D1Database, sourceKey: string, routeKey:
     let recordedValidationFailure: true | undefined;
     try {
       await finishRun(db, runId, 'failed', seen, invalid, filtered, code, feed, retry, deterministic);
+      if (retry?.publisherNotBefore) {
+        const source = await db.prepare(`SELECT canonical_domain FROM media_sources WHERE source_key = ?`)
+          .bind(sourceKey).first<{ canonical_domain: string }>();
+        if (source?.canonical_domain) {
+          await persistPublisherRetryCooldown(db, source.canonical_domain, retry.publisherNotBefore);
+        }
+      }
       if (deterministic) recordedValidationFailure = true;
     }
     catch { console.error(JSON.stringify({ event: 'run_evidence_unavailable', run_id: runId })); }

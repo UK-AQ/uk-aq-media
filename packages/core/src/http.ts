@@ -1,5 +1,7 @@
 export class HttpError extends Error {
-  constructor(public readonly status: number, message: string) { super(message); }
+  constructor(public readonly status: number, message: string,
+    public readonly retry?: { delay_seconds: number; not_before: string;
+      publisher_not_before?: string; reason: 'retry_after' | 'backoff' }) { super(message); }
 }
 export function json(value: unknown, status = 200, cache = 'no-store'): Response {
   return Response.json(value, { status, headers: {
@@ -13,7 +15,8 @@ export function boundedLimit(url: URL, defaultLimit = 20, maximum = 50): number 
   return Math.min(Number(raw), maximum);
 }
 export function httpFailure(error: unknown): Response {
-  if (error instanceof HttpError) return json({ error: error.message }, error.status);
+  if (error instanceof HttpError) return json({ error: error.message,
+    ...(error.retry ? { retry: error.retry } : {}) }, error.status);
   console.error(JSON.stringify({ event: 'media_request_failed' }));
   return json({ error: 'temporarily_unavailable' }, 503);
 }

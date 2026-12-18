@@ -1,5 +1,6 @@
 import {
-  inspectPreviewImageUrl, remotePreviewUrl, storedImagePlatformTenants, type ImagePlatform, type StoredPreviewIdentity,
+  imageDomainCheckTargets, inspectPreviewImageUrl, remotePreviewUrl, storedImagePlatformTenants,
+  type ImagePlatform, type StoredPreviewIdentity,
 } from './canonical-url';
 import { HttpError } from './http';
 import { validJpegStructure } from './jpeg-structure';
@@ -12,7 +13,17 @@ export const REMOTE_PREVIEW_IMAGE_HEADERS = {
 
 export type RemotePreviewImageFetchResult =
   | { response: Response; url: string; hosts: string[]; failure: null }
-  | { response: null; failure: 'timeout' | 'failed' | 'redirect'; reason?: string };
+  | { response: null; failure: 'timeout' | 'failed' | 'redirect'; reasonCode?: string;
+      requestHost?: string; rejectedHost?: string;
+      upstreamStatus?: number };
+
+export class RemotePreviewImageError extends HttpError {
+  constructor(status: number, message: string, public readonly requestHost?: string,
+    public readonly reasonCode?: string, public readonly upstreamStatus?: number,
+    public readonly rejectedHost?: string) {
+    super(status, message);
+  }
+}
 
 async function cancel(response: Response): Promise<void> {
   try { await response.body?.cancel(); } catch { /* best effort */ }
@@ -27,7 +38,10 @@ export async function fetchRemotePreviewImage(imageUrl: string, source: StoredPr
   const tenants = imageUrl === source.og_image_url ||
     imageUrl === remotePreviewUrl(source.og_image_url, source, undefined, stored) ? stored : undefined;
   const selected = inspectPreviewImageUrl(imageUrl, source, undefined, tenants);
-  if (selected.reason) return { response: null, failure: 'redirect', reason: selected.reason };
+  if (selected.reason) {
+    return { response: null, failure: 'redirect', reasonCode: selected.reason,
+      rejectedHost: selected.rejectedHost };
+  }
   let candidate = selected;
 
   const visited = new Set<string>();
@@ -37,9 +51,9 @@ export async function fetchRemotePreviewImage(imageUrl: string, source: StoredPr
     const requestUrl = candidate.url;
     const { platform, tenantId } = candidate;
     const hostname = new URL(requestUrl).hostname;
-    const rejected = (reason: string) => ({ response: null, failure: 'redirect' as const,
-      reason: `${reason}:hop_${hop}:${hostname}` });
-    if (signal.aborted) return { response: null, failure: 'timeout' };
+    const rejected = (reasonCode: string, rejectedHost = hostname) => ({ response: null, failure: 'redirect' as const,
+      reasonCode, requestHost: hostname, rejectedHost });
+    if (signal.aborted) return { response: null, failure: 'timeout', requestHost: hostname };
     const requestIdentity = new URL(requestUrl).href;
     if (visited.has(requestIdentity)) return rejected('redirect_loop');
     visited.add(requestIdentity);
@@ -51,20 +65,22 @@ export async function fetchRemotePreviewImage(imageUrl: string, source: StoredPr
       visitedTenants.set(platform, tenantId);
     }
     if (requireAllowedUrl) {
-      try { await requireAllowedUrl(requestUrl); }
-      catch (error) {
-        if (!(error instanceof HttpError) || !error.message.startsWith('publisher_domain_blocked:')) throw error;
-        return rejected('image_domain_blocked');
+      for (const checkUrl of imageDomainCheckTargets(requestUrl)) {
+        try { await requireAllowedUrl(checkUrl); }
+        catch (error) {
+          if (!(error instanceof HttpError) || !error.message.startsWith('publisher_domain_blocked:')) throw error;
+          return rejected('image_domain_blocked', new URL(checkUrl).hostname);
+        }
       }
     }
-    if (signal.aborted) return { response: null, failure: 'timeout' };
+    if (signal.aborted) return { response: null, failure: 'timeout', requestHost: hostname };
     let response: Response;
     try {
       response = await fetcher(requestUrl, {
         method: 'GET', redirect: 'manual', signal, headers: REMOTE_PREVIEW_IMAGE_HEADERS,
       });
     } catch {
-      return { response: null, failure: signal.aborted ? 'timeout' : 'failed' };
+      return { response: null, failure: signal.aborted ? 'timeout' : 'failed', requestHost: hostname };
     }
     if (response.redirected) {
       await cancel(response);
@@ -72,6 +88,11 @@ export async function fetchRemotePreviewImage(imageUrl: string, source: StoredPr
     }
     hosts.add(hostname);
     if (response.status < 300 || response.status >= 400) {
+      if (response.status === 429) {
+        await cancel(response);
+        return { response: null, failure: 'failed', reasonCode: 'publisher_http_429', requestHost: hostname,
+          upstreamStatus: 429 };
+      }
       return { response, url: requestUrl, hosts: [...hosts], failure: null };
     }
 
@@ -83,7 +104,7 @@ export async function fetchRemotePreviewImage(imageUrl: string, source: StoredPr
     if (hop === 3) return rejected('redirect_limit');
     if (/^http:/i.test(location)) return rejected('insecure_redirect');
     const destination = inspectPreviewImageUrl(location, source, requestUrl, tenants);
-    if (destination.reason) return rejected(destination.reason);
+    if (destination.reason) return rejected(destination.reason, destination.rejectedHost ?? hostname);
     candidate = destination;
   }
 }
@@ -121,15 +142,26 @@ export async function readRemotePreviewImage(imageUrl: string, source: StoredPre
   const timeout = setTimeout(() => controller.abort(), 10_000);
   try {
     const result = await fetchRemotePreviewImage(imageUrl, source, signal, fetch, requireAllowedUrl);
-    const upstream = result.response;
+    const responseHost = result.failure === null
+      ? new URL(result.url).hostname
+      : result.requestHost;
     if (signal.aborted || result.failure === 'timeout') {
-      if (upstream) await cancel(upstream);
-      throw new HttpError(504, 'image_upstream_timeout');
+      if (result.response) await cancel(result.response);
+      throw new RemotePreviewImageError(504, 'image_upstream_timeout', responseHost);
     }
-    if (!upstream?.ok) {
-      if (upstream) await cancel(upstream);
-      throw new HttpError(502, result.failure === 'redirect'
-        ? ['image_upstream_redirect', result.reason].filter(Boolean).join(':') : 'image_upstream_failed');
+    if (result.failure !== null) {
+      if (result.failure === 'redirect') {
+        throw new RemotePreviewImageError(502, 'image_upstream_redirect', responseHost,
+          result.reasonCode, undefined, result.rejectedHost);
+      }
+      throw new RemotePreviewImageError(502, 'image_upstream_failed', responseHost,
+        result.reasonCode, result.upstreamStatus);
+    }
+    const upstream = result.response;
+    if (!upstream.ok) {
+      await cancel(upstream);
+      throw new RemotePreviewImageError(502, 'image_upstream_failed', responseHost,
+        undefined, upstream.status);
     }
     const declared = upstream.headers.get('Content-Type')?.split(';', 1)[0]?.trim().toLowerCase() ?? '';
     const manchesterImage = isManchesterPresspageImage(imageUrl, source) &&
@@ -138,23 +170,25 @@ export async function readRemotePreviewImage(imageUrl: string, source: StoredPre
     const binaryJpeg = declared === 'application/octet-stream' && manchesterImage && upstream.status === 200;
     if (!binaryJpeg && !declared.startsWith('image/')) {
       await cancel(upstream);
-      throw new HttpError(415, 'invalid_image_content_type');
+      throw new RemotePreviewImageError(415, 'invalid_image_content_type', responseHost);
     }
     let bytes: Uint8Array;
     try { bytes = await readBoundedImageResponse(upstream); }
     catch (error) {
-      if (signal.aborted) throw new HttpError(504, 'image_upstream_timeout');
-      if (error instanceof Error && error.message === 'image_too_large') throw new HttpError(413, 'image_too_large');
-      if (error instanceof Error && error.message === 'image_missing_body') {
-        throw new HttpError(502, 'image_upstream_missing_body');
+      if (signal.aborted) throw new RemotePreviewImageError(504, 'image_upstream_timeout', responseHost);
+      if (error instanceof Error && error.message === 'image_too_large') {
+        throw new RemotePreviewImageError(413, 'image_too_large', responseHost);
       }
-      throw new HttpError(502, 'image_upstream_failed');
+      if (error instanceof Error && error.message === 'image_missing_body') {
+        throw new RemotePreviewImageError(502, 'image_upstream_missing_body', responseHost);
+      }
+      throw new RemotePreviewImageError(502, 'image_upstream_failed', responseHost);
     }
-    if (signal.aborted) throw new HttpError(504, 'image_upstream_timeout');
+    if (signal.aborted) throw new RemotePreviewImageError(504, 'image_upstream_timeout', responseHost);
     const contentType = binaryJpeg ? 'image/jpeg' : declared;
     if (!validRemoteImageSignature(bytes, contentType) ||
         manchesterImage && contentType === 'image/jpeg' && !validJpegStructure(bytes)) {
-      throw new HttpError(415, 'invalid_image_bytes');
+      throw new RemotePreviewImageError(415, 'invalid_image_bytes', responseHost);
     }
     return { bytes, contentType, hosts: result.hosts };
   } finally { clearTimeout(timeout); }

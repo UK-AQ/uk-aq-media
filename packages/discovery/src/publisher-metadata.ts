@@ -1,15 +1,17 @@
 import { protectedHeadline, type PublisherRestriction } from './admission-evidence';
-import { HttpError, loadSource, normaliseArticleAuthorForStorage, permitsImageMetadata,
+import { HttpError, isAolPublisherDomain, loadSource, normaliseArticleAuthorForStorage, permitsImageMetadata,
   requirePublisherDomainAllowed, type DiscoveredArticle, type Source } from '@uk-aq-media/core';
 import { fetchArticleHeadMetadata, normaliseMetadataText, normalisePublisherHeadline, publisherPublicationDate,
   type MetadataIdentityDiagnostic } from './article-head-metadata';
 import { revalidatePublisherRequest, type PublisherArticleMetadataTarget } from './article-metadata-fetch';
 import { configuredPublisherRssRouteKeys, discoverPublisherRss } from './publisher-rss';
 import { ScanError } from './rss';
+import type { ScanRetry } from './rss';
 import { publicationEvidence } from './publisher-publication-date';
 import { fetchFamiliesForCleanAirPublishedDate } from './families-for-clean-air-date';
+import { recoverIqairNewsroomImage } from './iqair-newsroom-image';
 
-type Publisher = Pick<Source, 'source_key' | 'canonical_domain' | 'name'>;
+type Publisher = Pick<Source, 'source_key' | 'canonical_domain' | 'name' | 'content_fetch_policy'>;
 
 // Verified publisher attribution is independent of whether the discovery route is configured.
 const verifiedPublisherNamesByDomain = new Map([['uk100.org', 'UK100']]);
@@ -41,9 +43,11 @@ export function verifiedPublisherHeadline(title: string, publisher: string | nul
   return explicit === headline || explicit === normalised ? normalised : headline;
 }
 
-export function permitsPublisherHtml(source: Pick<Source, 'source_key' | 'image_policy'>): boolean {
+export function permitsPublisherHtml(source: Pick<Source,
+  'source_key' | 'canonical_domain' | 'image_policy' | 'content_fetch_policy'>): boolean {
   return permitsImageMetadata(source.image_policy) &&
-    !['the-guardian', 'openaq', 'global-action-plan'].includes(source.source_key);
+    !isAolPublisherDomain(source) &&
+    !['the-guardian', 'openaq', 'global-action-plan', 'aol'].includes(source.source_key);
 }
 
 export async function resolvePublisherHeadMetadata(article: string | PublisherArticleMetadataTarget,
@@ -86,6 +90,9 @@ export async function resolvePublisherHeadMetadata(article: string | PublisherAr
     author: metadata.restriction || technicalByline ? null : normaliseArticleAuthorForStorage(author, publisher ?? source.name),
     published_at: publisherPublicationDate(metadata.publishedAt),
     image_url: metadata.previewUrl, image_error: metadata.previewError,
+    image_request_host: metadata.imageRequestHost,
+    image_rejected_host: metadata.imageRejectedHost ?? undefined,
+    image_extraction_method: 'article_head' as const,
     image_platform_provenance: metadata.previewProvenance,
     published_at_error: metadata.publishedAtConflict ? 'publication_date_conflict'
       : metadata.publishedAt ? null : metadata.publishedAtInvalid ? 'publication_date_invalid'
@@ -98,7 +105,7 @@ export async function resolvePublisherHeadMetadata(article: string | PublisherAr
 
 export function publisherMetadataFailure(error: unknown): 'disallowed' | 'unavailable' | 'transient' {
   const code = error instanceof Error ? error.message : '';
-  if (/(?:not_permitted|publisher_domain_blocked|_http_(?:401|403|451)\b)/.test(code)) return 'disallowed';
+  if (/(?:not_permitted|publisher_domain_blocked|image_domain_blocked|_http_(?:401|403|451)\b)/.test(code)) return 'disallowed';
   if (/article_head_(?:timeout|fetch_failed|read_failed|missing_body|incomplete|http_(?:408|425|429|5\d\d))$/
     .test(code)) return 'transient';
   return code.startsWith('article_head_') || code === 'metadata_rss_article_not_found'
@@ -121,12 +128,18 @@ export type PublisherMetadata = {
   verified_headline_publisher?: string | null;
   provider_headlines?: string[];
   partial_failure?: boolean;
+  retry?: ScanRetry;
   publisher_restriction?: PublisherRestriction;
   public_article?: boolean;
   access_identity_verified?: boolean;
   first_party_listing?: boolean;
   published_at_conflict?: boolean;
   identity_diagnostic?: MetadataIdentityDiagnostic;
+  image_request_host?: string;
+  image_rejected_host?: string;
+  image_extraction_method?: 'article_head' | 'first_party_listing' | 'publisher_rss' | 'guardian_rss' |
+    'manual_remote_image' | 'remote_image_fetch';
+  image_upstream_status?: number;
 };
 
 export function publisherRssMetadata(canonicalUrl: string, publisher: string,
@@ -175,6 +188,7 @@ export async function resolvePublisherMetadata(db: D1Database, articleId: number
             (existing?.published_at || metadata.published_at)) break;
       } catch (error) {
         if (error instanceof HttpError && error.message.startsWith('publisher_domain_blocked:')) throw error;
+        if (error instanceof ScanError && error.details.retry) throw error;
         failed = true;
       }
     }
@@ -202,7 +216,39 @@ export async function resolvePublisherMetadata(db: D1Database, articleId: number
   }
   if (!permitsPublisherHtml(source)) throw new ScanError('article_head_not_permitted');
   try {
-    const { recovered, published_at_conflict, ...metadata } = await resolvePublisherHeadMetadata(article, source, allow, existing);
+    const head = await resolvePublisherHeadMetadata(article, source, allow, existing);
+    const { recovered, published_at_conflict, ...headMetadata } = head;
+    const metadata: PublisherMetadata = headMetadata;
+    let imageRequestHost = metadata.image_request_host ?? new URL(canonicalUrl).hostname;
+    let imageExtractionMethod: PublisherMetadata['image_extraction_method'] = 'article_head';
+    if (!metadata.image_url && !metadata.publisher_restriction && source.canonical_domain === 'iqair.com' &&
+        source.image_policy === 'remote_preview' && existing?.needImage !== false) {
+      try {
+        const listing = await recoverIqairNewsroomImage(canonicalUrl, source, allow);
+        if (listing) {
+          metadata.image_url = listing.image_url;
+          metadata.image_error = listing.image_error;
+          metadata.image_platform_provenance = listing.image_platform_provenance;
+          metadata.image_rejected_host = listing.image_rejected_host ?? undefined;
+          imageRequestHost = listing.image_request_host;
+          imageExtractionMethod = 'first_party_listing';
+        }
+      } catch (error) {
+        const code = error instanceof ScanError && /^listing_[a-z0-9_]{1,80}$/.test(error.code)
+          ? error.code : error instanceof Error && error.message.startsWith('publisher_domain_blocked:')
+            ? 'image_domain_blocked' : 'listing_unavailable';
+        const status = /_(\d{3})$/.exec(code)?.[1];
+        metadata.image_error = code;
+        metadata.image_rejected_host = error instanceof ScanError
+          ? error.details.rejected_host : undefined;
+        metadata.image_upstream_status = status ? Number(status) : undefined;
+        metadata.partial_failure = !code.includes('domain_blocked');
+        metadata.retry = error instanceof ScanError ? error.details.retry : undefined;
+        imageRequestHost = error instanceof ScanError && error.details.request_host
+          ? error.details.request_host : 'www.iqair.com';
+        imageExtractionMethod = 'first_party_listing';
+      }
+    }
     if (!existing?.admissionRecheck && !metadata.publisher_restriction && !recovered &&
         source.source_key === 'families-for-clean-air' && !metadata.published_at &&
         (!metadata.identity_diagnostic || metadata.identity_diagnostic === 'metadata_identity_slash_verified') &&
@@ -219,7 +265,9 @@ export async function resolvePublisherMetadata(db: D1Database, articleId: number
         metadata.partial_failure = true;
       }
     }
-    return { ...metadata, published_at_conflict,
+    return { ...metadata, image_request_host: imageRequestHost,
+      image_extraction_method: imageExtractionMethod,
+      published_at_conflict,
       published_at_error: metadata.published_at ? null : metadata.published_at_error };
   } catch (error) {
     if (existing?.verifyAccess || source.source_key !== 'sky-news' || !(error instanceof ScanError) ||

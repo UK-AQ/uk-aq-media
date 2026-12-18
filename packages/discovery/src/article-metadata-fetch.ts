@@ -1,9 +1,9 @@
 import {
-  canonicalizeUrl, HttpError, publisherDomains, publisherHttpsUrl, type Source,
+  canonicalizeUrl, HttpError, isAolPublisherDomain, publisherDomains, publisherHttpsUrl, type Source,
 } from '@uk-aq-media/core';
-import { ScanError } from './rss';
+import { ScanError, scanRetryFromHttpResponse } from './rss';
 
-type PublisherDomain = Pick<Source, 'source_key' | 'canonical_domain'>;
+type PublisherDomain = Pick<Source, 'source_key' | 'canonical_domain' | 'content_fetch_policy'>;
 export type PublisherArticleMetadataTarget = { canonical_url: string; original_url?: string | null };
 type MetadataRoute = 'prohibited_redirect' | 'labour_home_preferred_www';
 type ArticleVerification = { identity_verified: boolean; public_article_verified: boolean };
@@ -75,6 +75,9 @@ export async function fetchPublisherArticleMetadata<T>(target: PublisherArticleM
   source: PublisherDomain, read: (response: Response, url: string, signal: AbortSignal,
     route: MetadataRoute | undefined, requestedUrl: string, onReadComplete?: () => void) => Promise<T>,
   options: FetchOptions<T> = {}): Promise<T> {
+  if (isAolPublisherDomain(source)) {
+    throw new ScanError('article_head_not_permitted');
+  }
   const canonical = publisherRequestUrl(target.canonical_url, source);
   if (!canonical) throw new ScanError('invalid_article_head_url');
   const original = target.original_url && equivalentHttpsUrl(target.original_url, target.canonical_url, source);
@@ -155,8 +158,12 @@ export async function fetchPublisherArticleMetadata<T>(target: PublisherArticleM
       }
       if (response.status < 300 || response.status >= 400) {
         if (!response.ok) {
+          const retry = scanRetryFromHttpResponse(response);
+          const requestHost = new URL(requestUrl).hostname;
           await cancelBody(response);
-          throw new ScanError(`article_head_http_${response.status}`);
+          throw new ScanError(`article_head_http_${response.status}`, {
+            ...(retry ? { retry } : {}), request_host: requestHost,
+          });
         }
         const challenge = response.headers.get('cf-mitigated')?.toLowerCase() === 'challenge';
         if (((options.revalidate || labourHomePreferred) && challenge) ||

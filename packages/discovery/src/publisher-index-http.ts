@@ -1,4 +1,4 @@
-import { ScanError } from './rss';
+import { ScanError, scanRetryFromHttpResponse } from './rss';
 
 const TIMEOUT_MS = 15_000;
 const MAX_REDIRECTS = 2;
@@ -6,7 +6,10 @@ const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 
 export async function fetchPublisherIndex(indexUrl: string, fetcher: typeof fetch,
   options: { maxBytes: number; errorPrefix: string; permittedUrl: (url: string) => string | null }): Promise<{ html: string; url: string }> {
-  const failure = (code: string) => new ScanError(options.errorPrefix + code);
+  const failure = (code: string, retry?: ReturnType<typeof scanRetryFromHttpResponse>, requestHost?: string) =>
+    new ScanError(options.errorPrefix + code, {
+      ...(retry ? { retry } : {}), ...(requestHost ? { request_host: requestHost } : {}),
+    });
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
@@ -40,8 +43,10 @@ export async function fetchPublisherIndex(indexUrl: string, fetcher: typeof fetc
       throw failure('route_scope_lost');
     }
     if (!response.ok || !response.body) {
+      const retry = scanRetryFromHttpResponse(response);
+      const requestHost = new URL(requestUrl).hostname;
       await response.body?.cancel();
-      throw failure(`http_${response.status}`);
+      throw failure(`http_${response.status}`, retry, requestHost);
     }
     const contentType = response.headers.get('Content-Type')?.split(';', 1)[0]?.trim().toLowerCase();
     if (contentType !== 'text/html' && contentType !== 'application/xhtml+xml') {

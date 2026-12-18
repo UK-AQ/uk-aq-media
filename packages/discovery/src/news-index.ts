@@ -1,5 +1,6 @@
 import {
-  canonicalizeUrl, canonicalUrlHash, publisherHttpsUrl, remotePreviewUrl,
+  canonicalizeUrl, canonicalUrlHash, isPublicSubstackArticleUrl, isSubstackPublisherDomain,
+  publisherHttpsUrl, remotePreviewUrl,
   type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import { parse, type DefaultTreeAdapterTypes } from 'parse5';
@@ -121,9 +122,11 @@ function listingUrl(raw: string, index: NewsIndex, source: Source): string | nul
     !url.search && !url.hash ? url.href : null;
 }
 
-function listingImage(image: Element | undefined, url: string, source: Source, index: NewsIndex): string | null {
+function listingImage(image: Element | undefined, url: string, source: Source, index: NewsIndex,
+  articleUrl: string): string | null {
   const src = image && attr(image, 'src');
   if (!src || source.image_policy !== 'remote_preview') return null;
+  if (isSubstackPublisherDomain(source) && !isPublicSubstackArticleUrl(articleUrl, source)) return null;
   try {
     const candidate = new URL(src, url);
     if (index.source_key === 'kings-college-london' && !exactPublisherHost(candidate, index)) return null;
@@ -170,7 +173,7 @@ export async function discoverNewsIndex(source: Source, routeKey: string, fetche
       canonical_url: canonical, canonical_url_hash: await canonicalUrlHash(canonical),
       original_url: original, title: card.title, author: null, publisher: source.name,
       published_at: publisherPublicationDate(card.date ?? null), categories: [], title_context: null,
-      preview_url: listingImage(card.image, url, source, index),
+      preview_url: listingImage(card.image, url, source, index, canonical),
       display_title: null, display_title_origin: null, preview_metadata_checked_at: null,
     });
     if (articles.length === MAX_ITEMS) break;
