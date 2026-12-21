@@ -1,6 +1,6 @@
 import {
   SourceSchema, canonicalizeUrl, canonicalUrlHash, publisherHttpsUrl,
-  blockedPublisherHosts, publisherAdmissionSql,
+  blockedPublisherHosts, publisherAdmissionSql, isSubstackPublisherDomain,
   prospectiveSyndicationStatements, reconcileHomepageLatestSix, indexSyndicationHashes, type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import {
@@ -291,14 +291,18 @@ export async function ingestGdeltChunk(db: D1Database, input: unknown,
     prepareCandidate(candidate, configuration.sources, configuration.scopes)));
   const blockedHosts = await blockedPublisherHosts(db, prepared.map(candidate => candidate.publisher_host));
   const isBlocked = (candidate: PreparedCandidate): boolean => blockedHosts.has(candidate.publisher_host);
-  const placeholders = prepared.map(() => '?').join(', ');
   const hashes = prepared.map(candidate => candidate.canonical_url_hash);
+  const placeholders = prepared.map(() => '?').join(', ');
   const [existingCandidates, existingArticles] = await Promise.all([
     db.prepare(`SELECT canonical_url_hash, promoted_article_id FROM media_gdelt_candidates
       WHERE canonical_url_hash IN (${placeholders})`).bind(...hashes)
       .all<{ canonical_url_hash: string; promoted_article_id: number | null }>(),
-    db.prepare(`SELECT canonical_url_hash FROM media_articles WHERE canonical_url_hash IN (${placeholders})`)
-      .bind(...hashes).all<{ canonical_url_hash: string }>(),
+    db.prepare(`WITH requested(hash) AS (SELECT value FROM json_each(?))
+      SELECT canonical_url_hash FROM media_articles
+        WHERE canonical_url_hash IN (SELECT hash FROM requested)
+      UNION ALL SELECT canonical_url_hash FROM media_article_identity_aliases
+        WHERE canonical_url_hash IN (SELECT hash FROM requested)`)
+      .bind(JSON.stringify(hashes)).all<{ canonical_url_hash: string }>(),
   ]);
   const existingCandidateMap = new Map(existingCandidates.results.map(row =>
     [row.canonical_url_hash, row.promoted_article_id]));
@@ -319,7 +323,8 @@ export async function ingestGdeltChunk(db: D1Database, input: unknown,
     else if (candidate.publisher_scope === 'non_uk') nonUk++;
     else unknown++;
     let source = candidate.source;
-    if (candidate.publisher_scope === 'uk' && !source && !isBlocked(candidate)) {
+    const substackCandidate = isSubstackPublisherDomain(candidate.publisher_host);
+    if (candidate.publisher_scope === 'uk' && !source && !isBlocked(candidate) && !substackCandidate) {
       source = await dynamicPublisherSource(candidate.publisher_domain);
       statements.push(insertDynamicSource(db, source, candidate, timestamp));
     }
@@ -327,6 +332,10 @@ export async function ingestGdeltChunk(db: D1Database, input: unknown,
     for (const family of candidate.input.families) {
       statements.push(persistCandidateFamily(db, candidate, family, data.file_stamp, timestamp));
     }
+    // GDELT TOC rows are discovery evidence, not independent public-page identity
+    // evidence. Retain Substack candidates for later bounded publisher discovery
+    // or authenticated manual addition without creating inbox article identities.
+    if (substackCandidate) continue;
     if (isBlocked(candidate) || candidate.publisher_scope !== 'uk') continue;
     if (!candidate.relevant) { relevanceFiltered++; continue; }
     if (!source) throw new Error('gdelt_uk_source_unavailable');
@@ -351,9 +360,11 @@ export async function ingestGdeltChunk(db: D1Database, input: unknown,
         article, [], null, timestamp));
     }
     statements.push(db.prepare(`UPDATE media_gdelt_candidates SET promoted_article_id =
-      (SELECT id FROM media_articles WHERE canonical_url_hash = ?), updated_at = ?
+      (SELECT id FROM media_articles WHERE canonical_url_hash = ?
+        UNION ALL SELECT article_id FROM media_article_identity_aliases WHERE canonical_url_hash = ? LIMIT 1), updated_at = ?
       WHERE canonical_url_hash = ?
-        AND ${publisherAdmissionSql([candidate.canonical_url, candidate.input.url])}`).bind(candidate.canonical_url_hash, timestamp,
+        AND ${publisherAdmissionSql([candidate.canonical_url, candidate.input.url])}`).bind(candidate.canonical_url_hash,
+        candidate.canonical_url_hash, timestamp,
         candidate.canonical_url_hash));
     if (!existingCandidateMap.get(candidate.canonical_url_hash)) {
       promoted++; promotionCandidates.push(candidate);

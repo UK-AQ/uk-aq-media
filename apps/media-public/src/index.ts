@@ -16,6 +16,7 @@ type FeedRow = PublicArticle & PreviewSelection & { feed_sort_at: string; topics
   topic_slugs_json?: string;
   pollutants_json: string; locations_json: string };
 type ImageRow = {
+  canonical_url: string;
   image_platform_provenance: string | null;
   source_key: string;
   og_image_url: string | null;
@@ -248,7 +249,7 @@ function imageResponse(bytes: Uint8Array, contentType: string): Response {
 
 async function articleImage(request: Request, env: MediaPublicEnv,
   context: ExecutionContext, id: number): Promise<Response> {
-  const row = await env.MEDIA_DB.prepare(`SELECT a.source_key, a.og_image_url, a.image_platform_provenance,
+  const row = await env.MEDIA_DB.prepare(`SELECT a.source_key, a.canonical_url, a.og_image_url, a.image_platform_provenance,
     a.image_policy AS article_image_policy, s.image_policy AS source_image_policy,
     s.canonical_domain, li.object_key AS local_image_object_key,
     li.source_image_url AS local_image_source_url,

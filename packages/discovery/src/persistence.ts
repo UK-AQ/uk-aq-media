@@ -37,7 +37,7 @@ const UPDATE_DISCOVERY_TIMESTAMPS_SQL = `
     updated_at = max(media_articles.updated_at, excluded.updated_at)`;
 
 const UPDATE_DISCOVERY_ATTRIBUTION_SQL = `
-    source_key = CASE WHEN EXISTS (
+    source_key = CASE WHEN media_articles.identity_manual = 0 AND EXISTS (
       SELECT 1 FROM media_article_discovery_evidence e
       WHERE e.article_id = media_articles.id AND e.provider_key = 'gdelt'
     ) AND NOT EXISTS (
@@ -45,7 +45,7 @@ const UPDATE_DISCOVERY_ATTRIBUTION_SQL = `
       WHERE e.article_id = media_articles.id
         AND e.provider_key IN ('publisher_rss', 'publisher_web_index')
     ) THEN excluded.source_key ELSE media_articles.source_key END,
-    original_url = CASE WHEN EXISTS (
+    original_url = CASE WHEN media_articles.identity_manual = 0 AND EXISTS (
       SELECT 1 FROM media_article_discovery_evidence e
       WHERE e.article_id = media_articles.id AND e.provider_key = 'gdelt'
     ) AND NOT EXISTS (
@@ -53,7 +53,12 @@ const UPDATE_DISCOVERY_ATTRIBUTION_SQL = `
       WHERE e.article_id = media_articles.id
         AND e.provider_key IN ('publisher_rss', 'publisher_web_index')
     ) THEN excluded.original_url ELSE media_articles.original_url END,
-    publisher = CASE WHEN EXISTS (
+    publisher_attribution_source = CASE WHEN media_articles.publisher_name_manual = 0 AND media_articles.identity_manual = 0
+      AND excluded.publisher_attribution_source IN ('configured_source', 'public_article_metadata')
+      AND (excluded.publisher_attribution_source = 'public_article_metadata'
+        OR media_articles.publisher_attribution_source = 'unknown')
+      THEN excluded.publisher_attribution_source ELSE media_articles.publisher_attribution_source END,
+    publisher = CASE WHEN media_articles.publisher_name_manual = 0 AND media_articles.identity_manual = 0 AND EXISTS (
       SELECT 1 FROM media_article_discovery_evidence e
       WHERE e.article_id = media_articles.id AND e.provider_key = 'gdelt'
     ) AND NOT EXISTS (
@@ -183,11 +188,11 @@ export function persistArticle(db: D1Database, source: Source, article: Discover
     ORDER BY candidate.id LIMIT 1
   )
   INSERT INTO media_articles (source_key, canonical_url, canonical_url_hash,
-    original_url, title, publisher, author, published_at, discovered_at, last_seen_at,
+    original_url, title, publisher, publisher_attribution_source, author, published_at, discovered_at, last_seen_at,
     topics_json, status, review_level, approval_method, approval_author_rule_key,
     og_image_url, image_platform_provenance, image_policy, display_title, display_title_origin, preview_metadata_checked_at,
     approved_at, mutation_key, created_at, updated_at)
-    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
       CASE WHEN EXISTS (SELECT 1 FROM possible_duplicate) THEN 'pending' ELSE ? END,
       ?,
       CASE WHEN EXISTS (SELECT 1 FROM possible_duplicate) THEN NULL ELSE ? END,
@@ -198,18 +203,22 @@ export function persistArticle(db: D1Database, source: Source, article: Discover
       ?, ?
     WHERE ${publisherAdmissionSql([article.canonical_url, article.original_url, ...(article.publisher_resolved_urls ?? [])])}
       AND ${admissionOpenSql('?')}
+      AND NOT EXISTS (SELECT 1 FROM media_article_identity_aliases alias
+        WHERE alias.canonical_url_hash = ?)
       ${releaseToken ? `AND EXISTS (SELECT 1 FROM ${ADMISSION_TABLE}
         WHERE canonical_url_hash = ? AND lease_token = ? AND released_at IS NOT NULL)` : ''}
     ${conflictUpdateSql}
     RETURNING id, revision`).bind(Number(possibleDuplicateCheck),
       ...possibleDuplicateBindings(source, article, storedAuthor),
       source.source_key, article.canonical_url,
-      article.canonical_url_hash, article.original_url, article.title, article.publisher ?? source.name, storedAuthor,
+      article.canonical_url_hash, article.original_url, article.title, article.publisher ?? source.name,
+      article.publisher_attribution_source ?? 'unknown', storedAuthor,
       article.published_at, now, now, JSON.stringify(article.categories), editorial.status,
       source.review_level, editorial.approval_method, editorial.approval_author_rule_key,
       article.preview_url, article.image_platform_provenance ?? null, source.image_policy, article.display_title, article.display_title_origin,
       article.preview_metadata_checked_at, editorial.status === 'approved' ? now : null,
       approvalObservationKey ?? discoveryKey, now, now, article.canonical_url_hash,
+      article.canonical_url_hash,
       ...(releaseToken ? [article.canonical_url_hash, releaseToken] : []));
 }
 
@@ -243,7 +252,9 @@ export function persistDiscoveryEvidence(db: D1Database, source: Source, provide
     (article_id, source_key, provider_key, route_key, matched_author_keys_json,
       always_include_applied, author_auto_approval_applied, first_seen_at, last_seen_at,
       observation_count)
-    SELECT (SELECT id FROM media_articles WHERE canonical_url_hash = ?), ?, ?, ?, ?, ?,
+    SELECT (SELECT id FROM media_articles WHERE canonical_url_hash = ?
+      UNION ALL SELECT article_id FROM media_article_identity_aliases WHERE canonical_url_hash = ? LIMIT 1),
+      ?, ?, ?, ?, ?,
       CASE WHEN ? IS NOT NULL AND EXISTS (
         SELECT 1 FROM media_articles
         WHERE canonical_url_hash = ? AND mutation_key = ?
@@ -251,7 +262,8 @@ export function persistDiscoveryEvidence(db: D1Database, source: Source, provide
           AND approval_author_rule_key = ?
       ) THEN 1 ELSE 0 END, ?, ?, 1
     WHERE ${publisherAdmissionSql([article.canonical_url, article.original_url, ...(article.publisher_resolved_urls ?? [])])}
-      AND EXISTS (SELECT 1 FROM media_articles WHERE canonical_url_hash = ?)
+      AND (EXISTS (SELECT 1 FROM media_articles WHERE canonical_url_hash = ?) OR
+        EXISTS (SELECT 1 FROM media_article_identity_aliases WHERE canonical_url_hash = ?))
     ON CONFLICT(article_id, provider_key, route_key) DO UPDATE SET
       matched_author_keys_json = (
         SELECT json_group_array(author_key) FROM (
@@ -268,9 +280,10 @@ export function persistDiscoveryEvidence(db: D1Database, source: Source, provide
         excluded.author_auto_approval_applied),
       last_seen_at = max(media_article_discovery_evidence.last_seen_at, excluded.last_seen_at),
       observation_count = media_article_discovery_evidence.observation_count + 1`)
-    .bind(article.canonical_url_hash, source.source_key, providerKey, routeKey,
+    .bind(article.canonical_url_hash, article.canonical_url_hash, source.source_key, providerKey, routeKey,
       JSON.stringify(ruleKeys),
       Number(matchedRules.some(rule => rule.inclusion_policy === 'always_include')),
       approvalObservationKey, article.canonical_url_hash, approvalObservationKey,
-      selectedAutoRule?.author_key ?? null, now, now, article.canonical_url_hash);
+      selectedAutoRule?.author_key ?? null, now, now,
+      article.canonical_url_hash, article.canonical_url_hash);
 }

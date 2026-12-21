@@ -1,7 +1,8 @@
 import { ADMISSION_TABLE, admissionApprovalSql, admissionOpenSql, loadArticleAcquisition, recordAdmission } from './admission-state';
 import { publisherAdmissionEvidence } from './admission-evidence';
 import {
-  domainBlockedSql, indexSyndicationHashes, isAolPublisherDomain, loadSource, permitsImageMetadata, publisherAdmissionSql, publisherHostnameSql,
+  domainBlockedSql, indexSyndicationHashes, isAolPublisherDomain, isSubstackPublisherDomain,
+  loadSource, permitsImageMetadata, publisherAdmissionSql, publisherHostnameSql,
   reconcileHomepageLatestSix, requirePublisherDomainAllowed, type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import { normaliseMetadataText } from './article-head-metadata';
@@ -24,6 +25,8 @@ type WorkSeed = {
   fresh?: boolean;
   force?: boolean;
   mutationKey?: string;
+  imageDiagnostic?: ImageDiagnostic | null;
+  imageDiagnosticCheckedAt?: string;
 };
 
 export const metadataEditProtectedSql = (articleId: string,
@@ -234,13 +237,18 @@ export function observedMetadataOutcome(existing: Pick<DiscoveredArticle, 'autho
 export function seedArticleMetadataWork(db: D1Database, rows: WorkSeed[], now: string,
   publishedByGdelt = false): D1PreparedStatement {
   return db.prepare(`INSERT INTO media_article_metadata_work
-    (article_id, status, attempts, next_at, normalise_new_title, checked_at)
+    (article_id, status, attempts, next_at, normalise_new_title, checked_at,
+      image_diagnostic_json, image_diagnostic_checked_at)
     SELECT a.id, json_extract(seed.value, '$.status'),
       CASE json_extract(seed.value, '$.status') WHEN 'pending' THEN 0 ELSE 1 END,
       CASE json_extract(seed.value, '$.status') WHEN 'pending' THEN ?
         WHEN 'transient' THEN ? ELSE NULL END,
       CASE WHEN json_extract(seed.value, '$.fresh') = 1 AND a.created_at = ? THEN 1 ELSE 0 END,
-      CASE json_extract(seed.value, '$.status') WHEN 'pending' THEN NULL ELSE ? END
+      CASE json_extract(seed.value, '$.status') WHEN 'pending' THEN NULL ELSE ? END,
+      CASE WHEN a.og_image_url IS NULL AND NOT ${metadataEditProtectedSql('a.id', 'image')}
+        THEN json_extract(seed.value, '$.imageDiagnostic') END,
+      CASE WHEN a.og_image_url IS NULL AND NOT ${metadataEditProtectedSql('a.id', 'image')}
+        THEN json_extract(seed.value, '$.imageDiagnosticCheckedAt') END
     FROM json_each(?) seed JOIN media_articles a ON a.canonical_url_hash = json_extract(seed.value, '$.hash')
     WHERE (a.author IS NULL OR a.published_at IS NULL OR a.og_image_url IS NULL
       OR json_extract(seed.value, '$.force') = 1 OR json_extract(seed.value, '$.fresh') = 1)
@@ -250,8 +258,21 @@ export function seedArticleMetadataWork(db: D1Database, rows: WorkSeed[], now: s
         OR a.mutation_key = json_extract(seed.value, '$.mutationKey'))
       AND (? = 0 OR EXISTS (SELECT 1 FROM media_article_discovery_evidence e
         WHERE e.article_id = a.id AND e.provider_key = 'gdelt'))
-    ON CONFLICT(article_id) DO NOTHING`)
-    .bind(now, nextRetry(1, Date.parse(now)), now, now, JSON.stringify(rows), Number(publishedByGdelt));
+    ON CONFLICT(article_id) DO UPDATE SET status = 'pending', attempts = 0, next_at = excluded.next_at,
+      normalise_new_title = excluded.normalise_new_title, checked_at = NULL
+    WHERE media_article_metadata_work.status = 'complete'
+      AND media_article_metadata_work.reconcile_pending = 0
+      AND media_article_metadata_work.lease_token IS NULL
+      AND EXISTS (SELECT 1 FROM media_articles article
+        JOIN media_sources source ON source.source_key = article.source_key
+        WHERE article.id = excluded.article_id
+          AND article.publisher_attribution_source = 'unknown'
+          AND article.publisher_name_manual = 0
+          AND source.canonical_domain <> 'substack.com'
+          AND lower(source.canonical_domain) LIKE '%.substack.com'
+          AND article.canonical_url LIKE 'https://%/p/%')`)
+    .bind(now, nextRetry(1, Date.parse(now)), now, now, JSON.stringify(rows.map(row => ({ ...row,
+      imageDiagnostic: boundedImageDiagnosticJson(row.imageDiagnostic) }))), Number(publishedByGdelt));
 }
 
 export function resumeReleasedArticleMetadataWork(db: D1Database, articleId: number, hash: string, token: string,
@@ -343,6 +364,8 @@ export async function scheduleArticleMetadata(db: D1Database, queue: Queue<unkno
 type Article = {
   id: number; revision: number; source_key: string; canonical_url: string; canonical_url_hash: string;
   original_url: string; image_policy: string; title: string; publisher: string; author: string | null;
+  publisher_attribution_source: string;
+  publisher_name_manual: number;
   published_at: string | null; og_image_url: string | null; display_title: string | null;
   protection_title: number; protection_author: number; protection_date: number; protection_image: number;
   gdelt_title: string | null; topics_json: string; source_updated_at: string | null;
@@ -397,7 +420,8 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
         articleId, token).run();
   };
   const row = await db.prepare(`SELECT a.id, a.revision, a.source_key, a.canonical_url,
-    a.canonical_url_hash, a.original_url, a.image_policy, a.title, a.publisher, a.author,
+    a.canonical_url_hash, a.original_url, a.image_policy, a.title, a.publisher,
+    a.publisher_name_manual, a.publisher_attribution_source, a.author,
     a.published_at, a.og_image_url, a.display_title, a.topics_json,
     ${metadataEditProtectedSql('a.id', 'original-title')} AS protection_title,
     ${metadataEditProtectedSql('a.id', 'author')} AS protection_author,
@@ -447,7 +471,9 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
   const manual = provider === 'manual';
   const allowNewTitle = !guardian && !manual && Boolean(claimed.normalise_new_title && !row.protection_title);
   if (guardian && (row.og_image_url || row.protection_image)) { await finish('complete', null, null); return; }
-  const needsPublisher = !repair && (hostnamePublisherLabel(row.publisher) || !row.publisher.trim());
+  const needsPublisher = !repair && row.publisher_name_manual !== 1 &&
+    (hostnamePublisherLabel(row.publisher) || !row.publisher.trim() ||
+      isSubstackPublisherDomain(source) && row.publisher_attribution_source === 'unknown');
   const needsAuthor = !repair && !row.author && !row.protection_author;
   const needsDate = repair !== 'image' && !row.published_at && !row.protection_date;
   const needsImage = repair !== 'date' && !row.og_image_url && !row.protection_image;
@@ -470,7 +496,8 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
   let publisherRetryAt: string | null = null;
   const previousImageDiagnostic = storedImageDiagnostic(claimed.image_diagnostic_json);
   const listingOnlyRetry = needsImage && source.canonical_domain === 'iqair.com' &&
-    previousImageDiagnostic?.upstream_status === 429 &&
+    previousImageDiagnostic?.category === 'publisher_http_429' &&
+    previousImageDiagnostic.upstream_status === 429 &&
     ['article_head', 'first_party_listing'].includes(previousImageDiagnostic.extraction_method ?? '');
   if (repair) console.info('publisher_metadata_repair_route_selected', { article_id: articleId, scope: repair,
     network_request: false, route: listingOnlyRetry ? 'iqair_newsroom_listing' : 'publisher_metadata' });
@@ -558,6 +585,9 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
     ? verifiedPublisherHeadline(matchesPromotion ? rawTitle : row.title,
       metadata.publisher, metadata.explicit_headline, metadata.verified_headline) : row.title;
   const publisher = !listingOnlyRetry && needsPublisher && metadata.publisher ? metadata.publisher : row.publisher;
+  const publisherAttribution = row.publisher_name_manual === 1 ? 'operator_confirmed' :
+    isSubstackPublisherDomain(source) ? metadata.publisher_attribution_source ?? 'unavailable' :
+      row.publisher_attribution_source;
   const author = !listingOnlyRetry && needsAuthor ? metadata.author : row.author;
   const publishedAt = !listingOnlyRetry && needsDate ? metadata.published_at : row.published_at;
   const image = needsImage ? metadata.image_url : row.og_image_url;
@@ -577,13 +607,14 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
     extractionMethod: metadata.image_extraction_method ?? 'article_head',
     upstreamStatus: metadata.image_upstream_status,
   }) : null;
-  if (title === row.title && publisher === row.publisher && author === row.author &&
+  if (title === row.title && publisher === row.publisher &&
+      publisherAttribution === row.publisher_attribution_source && author === row.author &&
       publishedAt === row.published_at && image === row.og_image_url && compact === row.display_title) {
     await finish(outcome, retryAt, needsImage ? imageDiagnostic : undefined);
     return;
   }
   const statements = [
-    db.prepare(`UPDATE media_articles SET title = ?, publisher = ?, author = ?, published_at = ?,
+    db.prepare(`UPDATE media_articles SET title = ?, publisher = ?, publisher_attribution_source = ?, author = ?, published_at = ?,
       image_platform_provenance = CASE WHEN og_image_url IS NULL AND ? IS NOT NULL THEN ?
         ELSE image_platform_provenance END,
       og_image_url = ?, display_title = ?, display_title_origin = CASE
@@ -593,7 +624,8 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
       updated_at = ?, revision = revision + 1
       WHERE id = ? AND revision = ? AND source_key = ? AND image_policy = ?
         AND title IS ? AND publisher IS ? AND author IS ? AND published_at IS ?
-        AND og_image_url IS ? AND display_title IS ?
+        AND og_image_url IS ? AND display_title IS ? AND publisher_name_manual = ?
+        AND publisher_attribution_source IS ?
         AND EXISTS (SELECT 1 FROM media_sources s WHERE s.source_key = media_articles.source_key
           AND s.retired_at IS NULL AND s.image_policy = ? AND s.name = ?
           AND s.canonical_domain = ? AND s.updated_at = ?)
@@ -601,10 +633,12 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
           AND w.lease_token = ?)
         AND ${publisherAdmissionSql(targets)} AND ${admissionOpenSql('media_articles.canonical_url_hash')}
         RETURNING id`)
-      .bind(title, publisher, author, publishedAt, image, metadata.image_platform_provenance ?? null,
+      .bind(title, publisher, publisherAttribution, author, publishedAt, image, metadata.image_platform_provenance ?? null,
         image, compact, compact, image, at, at,
         row.id, row.revision, row.source_key, row.image_policy, row.title, row.publisher,
-        row.author, row.published_at, row.og_image_url, row.display_title, source.image_policy,
+        row.author, row.published_at, row.og_image_url, row.display_title, row.publisher_name_manual,
+        row.publisher_attribution_source,
+        source.image_policy,
         source.name, source.canonical_domain, row.source_updated_at, token),
     db.prepare(`UPDATE media_article_metadata_work SET status = ?, reconcile_pending = 1, checked_at = ?,
       image_diagnostic_json = CASE WHEN ? THEN ? ELSE image_diagnostic_json END,

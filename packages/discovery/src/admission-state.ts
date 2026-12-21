@@ -1,4 +1,5 @@
-import { publisherAdmissionSql, publisherHttpsUrl, type DiscoveredArticle, type Source } from '@uk-aq-media/core';
+import { domainBlockedSql, isSubstackInboxUrl, publisherAdmissionSql, publisherHostnameSql,
+  publisherHttpsUrl, type DiscoveredArticle, type Source } from '@uk-aq-media/core';
 import { publisherAdmissionEvidence, type PublisherRestriction } from './admission-evidence';
 
 export const ADMISSION_TABLE = 'media_publisher_admission_deferrals';
@@ -16,8 +17,19 @@ export type AdmissionRow = {
 };
 
 export function admissionOpenSql(hash: string): string {
-  return `NOT EXISTS (SELECT 1 FROM ${ADMISSION_TABLE} admission
-    WHERE admission.canonical_url_hash = ${hash} AND admission.released_at IS NULL)`;
+  // Bind the caller's expression once, before entering the admission/alias scope.
+  // This also prevents an unqualified outer column from binding to an inner table.
+  return `NOT EXISTS (SELECT 1 FROM (SELECT ${hash} AS hash) requested
+    JOIN ${ADMISSION_TABLE} admission ON admission.released_at IS NULL
+    AND (admission.canonical_url_hash = requested.hash
+      OR admission.canonical_url_hash = (SELECT article.canonical_url_hash
+        FROM media_article_identity_aliases alias
+        JOIN media_articles article ON article.id = alias.article_id
+        WHERE alias.canonical_url_hash = requested.hash)
+      OR admission.canonical_url_hash IN (SELECT alias.canonical_url_hash
+        FROM media_article_identity_aliases alias
+        JOIN media_articles article ON article.id = alias.article_id
+        WHERE article.canonical_url_hash = requested.hash)))`;
 }
 
 export function admissionApprovalSql(articleId: string): string {
@@ -25,8 +37,11 @@ export function admissionApprovalSql(articleId: string): string {
 }
 
 export async function loadAdmission(db: D1Database, hash: string): Promise<AdmissionRow | null> {
-  return db.prepare(`SELECT * FROM ${ADMISSION_TABLE} WHERE canonical_url_hash = ?`)
-    .bind(hash).first<AdmissionRow>();
+  return db.prepare(`SELECT * FROM ${ADMISSION_TABLE} WHERE canonical_url_hash = ? OR canonical_url_hash = (
+    SELECT article.canonical_url_hash FROM media_article_identity_aliases alias
+    JOIN media_articles article ON article.id = alias.article_id WHERE alias.canonical_url_hash = ?)
+    ORDER BY CASE WHEN canonical_url_hash = ? THEN 0 ELSE 1 END LIMIT 1`)
+    .bind(hash, hash, hash).first<AdmissionRow>();
 }
 
 type AdmissionSummary = Pick<AdmissionRow, 'canonical_url_hash' | 'future_at' | 'restriction' |
@@ -53,7 +68,8 @@ export type AdmissionArticle = Pick<DiscoveredArticle, 'canonical_url' | 'canoni
 type ArticleAcquisition = Pick<AdmissionRow, 'provider_key' | 'route_key'>;
 
 function articleAcquisitionSql(article: string): string {
-  return `CASE WHEN EXISTS (
+  return `CASE WHEN ${article}.identity_manual = 1 THEN json_object('provider_key', 'manual', 'route_key', 'identity_correction')
+  WHEN EXISTS (
     SELECT 1 FROM media_article_events ev WHERE ev.article_id = ${article}.id
       AND ev.event_key GLOB 'admin:add:*' AND ev.from_status IS NULL
   ) THEN json_object('provider_key', 'manual', 'route_key', 'url_add')
@@ -74,33 +90,62 @@ export async function loadArticleAcquisition(db: D1Database, id: number): Promis
 export function recordAdmission(db: D1Database, source: Pick<Source, 'source_key' | 'name'> & Partial<Pick<Source, 'canonical_domain'>>,
   article: AdmissionArticle, provider: string, route: string, firstParty: boolean,
   now: string, observation?: ArticleAcquisition): D1PreparedStatement | null {
-  const evidence = publisherAdmissionEvidence(article, firstParty, now);
-  if (!evidence.deferred) return null;
   const allowedSource = { source_key: source.source_key,
     canonical_domain: source.canonical_domain ?? new URL(article.canonical_url).hostname };
-  if (!publisherHttpsUrl(article.original_url, allowedSource)) return null;
+  const inboxSubmitted = isSubstackInboxUrl(article.original_url, 'substack.com') ||
+    isSubstackInboxUrl(article.canonical_url, 'substack.com');
+  const submittedUrlAllowed = publisherHttpsUrl(article.original_url, allowedSource) ||
+    inboxSubmitted && publisherHttpsUrl(article.canonical_url, allowedSource);
+  if (!submittedUrlAllowed) return null;
+  const inboxCanonical = isSubstackInboxUrl(article.canonical_url, 'substack.com');
+  const safeSubmittedOriginal = isSubstackInboxUrl(article.original_url, 'substack.com')
+    ? article.canonical_url : article.original_url;
+  const trustedListingEvidence = firstParty && !inboxSubmitted;
+  const evidence = publisherAdmissionEvidence(article, trustedListingEvidence, now);
+  if (!evidence.deferred) return null;
   const d = ADMISSION_TABLE;
   const stronger = 'excluded.restriction > ' + d + '.restriction';
   // Metadata observations add evidence without replacing established acquisition authority.
   const betterProvenance = observation
     ? `${d}.provider_key IN ('existing', 'admin_metadata') AND excluded.provider_key <> 'existing'`
     : `excluded.provider_key LIKE 'publisher_%' OR ${d}.provider_key NOT LIKE 'publisher_%'`;
-  const provenance = [{ source_key: source.source_key, provider_key: provider, route_key: route }];
+  const provenance: Array<Record<string, unknown>> = [{ source_key: source.source_key, provider_key: provider, route_key: route,
+    submitted_canonical_url: article.canonical_url, submitted_url: article.original_url,
+    acquisition_target: inboxSubmitted ? null : article.original_url,
+    first_party_evidence: trustedListingEvidence }];
   if (observation) provenance.push({ source_key: source.source_key, ...observation });
   const newEvidence = `(${d}.released_at IS NOT NULL OR ${stronger}
     OR (? = 1 AND (excluded.published_at IS NOT NULL AND excluded.published_at IS NOT ${d}.published_at
       OR excluded.restriction >= ${d}.restriction AND excluded.headline IS NOT ${d}.headline)))`;
+  const resolvedTargets = (article.publisher_resolved_urls ?? []).filter(url =>
+    !isSubstackInboxUrl(url, 'substack.com'));
+  const admissionTargets = inboxSubmitted ? resolvedTargets :
+    [article.canonical_url, article.original_url, ...resolvedTargets];
+  const allowedTargetsSql = admissionTargets.length ? publisherAdmissionSql(admissionTargets) : '1';
+  const aliasOnlyForInbox = inboxCanonical
+    ? `AND EXISTS (SELECT 1 FROM media_article_identity_aliases alias
+        WHERE alias.canonical_url_hash = ?)` : '';
   return db.prepare(`INSERT INTO ${d}
     (canonical_url_hash, canonical_url, original_url, source_key, publisher, provider_key, route_key,
       headline, published_at, future_at, restriction, provenance_json, categories_json,
       first_seen_at, last_seen_at, next_at, retry_anchor_at, held_article_id, outcome)
-    SELECT identity.hash, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+    SELECT identity.hash, identity.canonical_url, identity.original_url,
+      identity.source_key, identity.publisher, ?, ?, ?, ?, ?, ?, ?, ?,
       coalesce(a.discovered_at, ?), ?, CASE WHEN a.status = 'approved' THEN NULL ELSE ? END, ?, a.id,
       CASE WHEN a.status = 'approved' THEN 'approved_anomaly' ELSE 'deferred' END
-    FROM (SELECT ? AS hash) identity
+    FROM (SELECT coalesce(owner.canonical_url_hash, ?) AS hash,
+        coalesce(owner.canonical_url, ?) AS canonical_url,
+      coalesce(owner.original_url, ?) AS original_url,
+        coalesce(owner.source_key, ?) AS source_key,
+        coalesce(owner.publisher, ?) AS publisher
+      FROM (SELECT 1) seed
+      LEFT JOIN media_article_identity_aliases alias ON alias.canonical_url_hash = ?
+      LEFT JOIN media_articles owner ON owner.id = alias.article_id) identity
     LEFT JOIN media_articles a ON a.canonical_url_hash = identity.hash
-    WHERE ${publisherAdmissionSql([article.canonical_url, article.original_url,
-      ...(article.publisher_resolved_urls ?? [])])}
+    WHERE ${allowedTargetsSql}
+      AND NOT ${domainBlockedSql(publisherHostnameSql('identity.canonical_url'))}
+      AND NOT ${domainBlockedSql(publisherHostnameSql('identity.original_url'))}
+      ${aliasOnlyForInbox}
     ON CONFLICT(canonical_url_hash) DO UPDATE SET
       last_seen_at = max(${d}.last_seen_at, excluded.last_seen_at),
       original_url = CASE WHEN ${betterProvenance} THEN excluded.original_url ELSE ${d}.original_url END,
@@ -141,12 +186,13 @@ export function recordAdmission(db: D1Database, source: Pick<Source, 'source_key
       AND NOT (${d}.released_at IS NOT NULL AND ? = 0 AND excluded.restriction = 1)
       AND NOT (${d}.released_at IS NOT NULL AND excluded.headline = ${d}.headline
         AND excluded.published_at IS ${d}.published_at AND excluded.restriction < 3)`)
-    .bind(article.canonical_url, article.original_url, source.source_key, article.publisher ?? source.name,
-      provider, route, article.title, evidence.date, evidence.futureAt, evidence.restriction,
+    .bind(provider, route, article.title, evidence.date, evidence.futureAt, evidence.restriction,
       JSON.stringify(provenance),
-      JSON.stringify(article.categories), now, now, evidence.futureAt ?? now, evidence.futureAt ?? now, article.canonical_url_hash,
-      Number(firstParty), Number(firstParty), Number(firstParty),
-      ...Array.from({ length: 9 }, () => Number(firstParty)));
+      JSON.stringify(article.categories), now, now, evidence.futureAt ?? now, evidence.futureAt ?? now,
+      article.canonical_url_hash, article.canonical_url, safeSubmittedOriginal,
+      source.source_key, article.publisher ?? source.name, article.canonical_url_hash,
+      ...(inboxCanonical ? [article.canonical_url_hash] : []),
+      ...Array.from({ length: 12 }, () => Number(trustedListingEvidence)));
 }
 
 // A bounded lookup also protects older Pending rows encountered by the
@@ -154,7 +200,9 @@ export function recordAdmission(db: D1Database, source: Pick<Source, 'source_key
 export async function articleAdmissions(db: D1Database, ids: number[]) {
   const bindings = JSON.stringify(ids);
   const loadStored = () => db.prepare(`SELECT d.*, a.id AS article_id FROM ${ADMISSION_TABLE} d
-    JOIN media_articles a ON a.canonical_url_hash = d.canonical_url_hash
+    JOIN media_articles a ON a.canonical_url_hash = d.canonical_url_hash OR EXISTS (
+      SELECT 1 FROM media_article_identity_aliases alias
+      WHERE alias.canonical_url_hash = d.canonical_url_hash AND alias.article_id = a.id)
     WHERE a.id IN (SELECT value FROM json_each(?))`).bind(bindings).all<AdmissionRow & { article_id: number }>();
   const [{ results: articles }, { results: holds }] = await Promise.all([
     db.prepare(`SELECT a.id, a.status, a.canonical_url, a.canonical_url_hash,

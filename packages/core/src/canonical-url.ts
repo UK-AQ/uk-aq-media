@@ -1,6 +1,7 @@
 const trackingKeys = new Set(['fbclid', 'gclid', 'dclid', 'msclkid', 'mc_cid', 'mc_eid']);
 
 export type PublisherDomainIdentity = {
+  canonical_url?: string;
   source_key: string;
   canonical_domain: string;
 };
@@ -137,7 +138,15 @@ const publisherDomainPreviewImageHostnames: Readonly<Record<string, readonly str
 const WORDPRESS_PHOTON_HOSTS = new Set(['i0.wp.com', 'i1.wp.com', 'i2.wp.com', 'i3.wp.com']);
 
 export type ImagePlatform = 'squarespace' | 'webflow' | 'shopify';
-export type ImagePlatformTenants = Partial<Record<ImagePlatform, string | null>>;
+export type ExactArticleImageEvidence = {
+  article: string;
+  image: string;
+  selectedImage?: string;
+  publisher: string;
+};
+export type ImagePlatformTenants = Partial<Record<ImagePlatform, string | null>> & {
+  exactArticleImage?: ExactArticleImageEvidence;
+};
 export type StoredPreviewIdentity = PublisherDomainIdentity & {
   og_image_url?: string | null;
   image_platform_provenance?: string | null;
@@ -168,19 +177,49 @@ export function imagePlatformSiteId(value: unknown, platform: ImagePlatform = 's
   return SITE_ID.test(value) ? value.toLowerCase() : undefined;
 }
 
+function normalisedExactArticleImageUrl(declaredImage: string): string | null {
+  const url = safeImageUrl(declaredImage);
+  if (!url) return null;
+  const shared = sharedImageCdns.get(url.hostname);
+  if (shared?.platform !== 'squarespace' || url.protocol !== 'http:') return null;
+  const [, site, asset] = shared.path.exec(url.pathname) ?? [];
+  if (!site || !validAssetPath(asset)) return null;
+  return declaredImage.replace(/^http:/i, 'https:');
+}
+
+function exactArticleImageSelectionMatches(evidence: ExactArticleImageEvidence,
+  candidateImage: string): boolean {
+  const normalisedImage = normalisedExactArticleImageUrl(evidence.image);
+  const selectedImage = normalisedImage ?? evidence.image;
+  if (evidence.selectedImage !== undefined && evidence.selectedImage !== selectedImage) return false;
+  return candidateImage === evidence.image || candidateImage === selectedImage;
+}
+
+export function exactArticleImageEvidenceMatches(image: string,
+  source: PublisherDomainIdentity, evidence: ExactArticleImageEvidence | undefined): boolean {
+  return Boolean(evidence && evidence.article === source.canonical_url &&
+    evidence.publisher === normaliseDomain(source.canonical_domain) &&
+    exactArticleImageSelectionMatches(evidence, image));
+}
+
 export function previewImageProvenance(image: string | null, source: PublisherDomainIdentity,
   tenants?: ImagePlatformTenants): string | null {
   const squarespace = tenants?.squarespace === null ? null : imagePlatformSiteId(tenants?.squarespace, 'squarespace');
   const webflow = tenants?.webflow === null ? null : imagePlatformSiteId(tenants?.webflow, 'webflow');
   const shopify = tenants?.shopify === null ? null : imagePlatformSiteId(tenants?.shopify, 'shopify');
   const inspected = image ? inspectPreviewImageUrl(image, source, undefined, tenants) : null;
-  if (inspected?.url && inspected.platform === 'shopify' && inspected.tenantId && shopify === undefined) {
+  const selectedImage = inspected?.url ?? null;
+  if (inspected?.url && inspected.platform === 'shopify' && inspected.tenantId && shopify === undefined && !tenants?.exactArticleImage) {
     tenants = { ...tenants, shopify: inspected.tenantId };
   }
   const verifiedShopify = tenants?.shopify === null ? null : imagePlatformSiteId(tenants?.shopify, 'shopify');
-  return image && (squarespace !== undefined || webflow !== undefined ||
+  const exactEvidence = tenants?.exactArticleImage;
+  const exactArticleImage = selectedImage && exactArticleImageEvidenceMatches(selectedImage, source, exactEvidence)
+    ? { ...exactEvidence!, selectedImage } : undefined;
+  return selectedImage && (exactArticleImage || squarespace !== undefined || webflow !== undefined ||
       verifiedShopify !== undefined) ? JSON.stringify({
-    image, publisher: normaliseDomain(source.canonical_domain),
+    image: selectedImage, publisher: normaliseDomain(source.canonical_domain),
+    ...(exactArticleImage ? { exactArticleImage } : {}),
     tenants: {
       squarespace, webflow,
       ...(verifiedShopify !== undefined ? { shopify: verifiedShopify } : {}),
@@ -192,9 +231,19 @@ export function storedImagePlatformTenants(source: StoredPreviewIdentity): Image
   if (!source.image_platform_provenance || !source.og_image_url) return undefined;
   try {
     const stored = JSON.parse(source.image_platform_provenance);
-    if (stored.image !== source.og_image_url ||
+    const storedImage = source.og_image_url;
+    if (stored.image !== storedImage ||
         stored.publisher !== normaliseDomain(source.canonical_domain) || !stored.tenants) return undefined;
+    const exact = stored.exactArticleImage as ExactArticleImageEvidence | undefined;
+    const storedSelectionMatches = exact && (exact.selectedImage === storedImage ||
+      exact.selectedImage === undefined && exact.image === storedImage);
+    const exactArticleImage = exact && storedSelectionMatches && source.canonical_url &&
+      exact.article === source.canonical_url && exact.publisher === stored.publisher &&
+      exactArticleImageSelectionMatches(exact, storedImage)
+      ? { article: exact.article, image: exact.image, selectedImage: storedImage,
+        publisher: exact.publisher } : undefined;
     return {
+      ...(exactArticleImage ? { exactArticleImage } : {}),
       squarespace: stored.tenants.squarespace === null ? null : imagePlatformSiteId(stored.tenants.squarespace, 'squarespace'),
       webflow: stored.tenants.webflow === null ? null : imagePlatformSiteId(stored.tenants.webflow, 'webflow'),
       ...(stored.tenants.shopify !== undefined ? {
@@ -384,18 +433,29 @@ export function inspectPreviewImageUrl(raw: unknown, source: PublisherDomainInpu
     const verified = verifiedPlatformTenants.get(domain)?.[shared.platform] ?? [];
     const observed = tenants?.[shared.platform];
     if (observed === null) return reject('preview_image_tenant_conflict');
-    if (!verified.length && !observed) return reject('preview_image_tenant_missing');
     const tenantId = site.toLowerCase();
     for (const [owner, platforms] of verifiedPlatformTenants) {
       if (owner !== domain && platforms[shared.platform]?.includes(tenantId)) {
         return reject('preview_image_tenant_conflict');
       }
     }
-    if (tenantId !== observed && !verified.includes(tenantId)) return reject('preview_image_tenant_conflict');
-    if (verified.includes(tenantId) && observed && !verified.includes(observed)) {
+    // Explicit contradictory tenant authority still wins over exact-asset evidence.
+    if (observed && [...verifiedPlatformTenants].some(([owner, platforms]) =>
+        owner !== domain && platforms[shared.platform]?.includes(observed))) {
       return reject('preview_image_tenant_conflict');
     }
-    return { url: legacy ? selected.replace(/^http:/i, 'https:') : selected, platform: shared.platform, tenantId };
+    const exact = tenants?.exactArticleImage;
+    const exactMatch = typeof source !== 'string' && Boolean(source.canonical_url) &&
+      exact?.article === source.canonical_url && exact?.publisher === domain && exact &&
+      exactArticleImageSelectionMatches(exact, selected);
+    if (!verified.length && !observed && !exactMatch) return reject('preview_image_tenant_missing');
+    if (tenantId !== observed && !verified.includes(tenantId) && !exactMatch) return reject('preview_image_tenant_conflict');
+    if (verified.length && observed && !verified.includes(observed) && (verified.includes(tenantId) || exactMatch)) {
+      return reject('preview_image_tenant_conflict');
+    }
+    const normalised = legacy ? normalisedExactArticleImageUrl(selected) : selected;
+    if (!normalised) return reject('invalid_preview_image_url');
+    return { url: normalised, platform: shared.platform, tenantId };
   }
   if (WORDPRESS_PHOTON_HOSTS.has(hostname)) {
     const match = /^\/([a-z0-9.-]+)\/wp-content\/uploads\/(.+)$/i.exec(pathname);

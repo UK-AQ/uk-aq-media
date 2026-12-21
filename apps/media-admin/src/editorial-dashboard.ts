@@ -8,6 +8,7 @@ import {
   hasPermittedPresentationImage, indexSyndicationHashes, loadSource, localCopyPermissionsMatch,
   imageDomainCheckTargets, isPublisherTenantImageCdnUrl, normaliseArticleAuthorForStorage, permitsImageMetadata, publisherHttpsUrl,
   inspectPreviewImageUrl, isPublicSubstackArticleUrl, isSharedPlatformImageUrl, isSubstackDeliveryImageUrl,
+  isSubstackInboxUrl, isSubstackPublisherDomain,
   previewImageProvenance, storedImagePlatformTenants, storedRemotePreviewUrl,
   readBoundedImageResponse, readRemotePreviewImage, RemotePreviewImageError,
   sourcePresentationPlaceholderPath,
@@ -25,8 +26,8 @@ import {
   configuredNewsIndexRoute, NEWS_INDEX_SOURCE_KEYS, newsIndexSourceMatches,
   configuredGuardianRouteKeys, configuredPublisherRssRouteKeys, hostnamePublisherLabel,
   metadataEditProtectedSql, metadataWorkSourceEligible, seedArticleMetadataWork, selectMetadataRepair, storedGuardianRssRoutes,
-  normaliseMetadataText, normalisePublisherHeadline, publisherPublicationDate, publisherRssMetadata, resolvePublisherMetadata,
-  boundedImageDiagnosticJson, classifyImageDiagnostic, safeDiagnosticHostname,
+  normaliseMetadataText, normalisePublisherHeadline, permitsPublisherHtml, publisherPublicationDate, publisherRssMetadata, resolvePublisherMetadata,
+  boundedImageDiagnosticJson, classifyImageDiagnostic, safeDiagnosticHostname, safeD1Failure,
   withPublisherRetryGate, ScanError,
   verifiedPublisherName, type PublisherMetadata,
 } from '@uk-aq-media/discovery';
@@ -93,6 +94,10 @@ const AddAuthorRuleBody = z.object({
   byline_aliases: z.array(z.string().min(1).max(200)).min(1).max(10),
 }).strict();
 const LookupBody = z.object({ url: z.url().max(2048) }).strict();
+const PublicationNameBody = z.object({ name: z.string().min(1).max(200) }).strict();
+const IdentityCorrectionPreviewBody = z.object({ url: z.url().max(2048) }).strict();
+const IdentityCorrectionApplyBody = z.object({ same_article_confirmed: z.literal(true),
+  publication_name_confirmed: z.literal(true).optional() }).strict();
 const ArticleOriginalTitleBody = z.object({ title: z.string(), expected_title: z.string() }).strict();
 const ArticleAuthorBody = z.object({ author: z.string().max(500).nullable() }).strict();
 const DATE_ONLY_PUBLISHED_AT = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -112,7 +117,8 @@ const ManualArticleBody = z.object({
   initial_status: z.enum(['pending', 'approved']),
   url: z.url().max(2048),
   title: z.string().min(1).max(1000),
-  publisher: z.string().min(1).max(200),
+  publisher: z.string().trim().min(1).max(200),
+  confirm_publication_name: z.literal(true).optional(),
   author: z.string().max(500).nullable().optional(),
   published_at: StoredPublishedAt.nullable().optional(),
   preview_image_url: z.url().max(2048).nullable().optional(),
@@ -456,6 +462,7 @@ async function sourceForUrl(db: D1Database, rawUrl: string): Promise<{
   source: SourceRow | null; domain: string; canonicalUrl: string; hash: string;
 }> {
   const domain = safeHostname(rawUrl);
+  const substackPublicationHost = isSubstackPublisherDomain(domain) && domain !== 'substack.com';
 
   // Only load sources whose configured domain can own this hostname. Explicit
   // configured sources win same-domain ties over GDELT/manual definitions, while
@@ -466,11 +473,12 @@ async function sourceForUrl(db: D1Database, rawUrl: string): Promise<{
       AND (? = lower(canonical_domain)
         OR ? LIKE '%.' || lower(canonical_domain)
         OR source_key IN ('the-independent', 'bbc-news'))
+      AND (? = 0 OR lower(canonical_domain) = ?)
     ORDER BY length(canonical_domain) DESC,
       CASE WHEN source_key LIKE 'manual-%' THEN 2
         WHEN source_key LIKE 'discovered-publisher-%' THEN 1 ELSE 0 END,
       source_key`)
-    .bind(domain, domain).all<SourceRow>();
+    .bind(domain, domain, Number(substackPublicationHost), domain).all<SourceRow>();
   const dedicated = results.find(candidate => NEWS_INDEX_SOURCE_KEYS.includes(candidate.source_key) &&
     newsIndexSourceMatches(rawUrl, candidate));
   const source = dedicated ?? results.find(candidate => {
@@ -484,6 +492,27 @@ async function sourceForUrl(db: D1Database, rawUrl: string): Promise<{
   try { canonicalUrl = canonicalizeUrl(rawUrl, source ?? domain); }
   catch { throw new HttpError(400, 'invalid_article_url'); }
   return { source, domain, canonicalUrl, hash: await canonicalUrlHash(canonicalUrl) };
+}
+
+function genericSubstackPublisherName(value: unknown): boolean {
+  return typeof value === 'string' && /^(?:substack|substack\.com)$/i.test(value.trim());
+}
+
+function verifiedSubstackUrl(url: string, source: Pick<SourceRow, 'source_key' | 'canonical_domain'>): boolean {
+  return isSubstackPublisherDomain(source) && source.canonical_domain.toLowerCase() !== 'substack.com' &&
+    isPublicSubstackArticleUrl(url, source);
+}
+
+function verifiedSubstackPublicArticle(metadata: PublisherMetadata | null | undefined): boolean {
+  return metadata?.public_article === true && !metadata.publisher_restriction &&
+    (!metadata.identity_diagnostic || metadata.identity_diagnostic === 'metadata_identity_slash_verified');
+}
+
+async function articleByCanonicalOrAliasHash(db: D1Database, hash: string): Promise<{ id: number } | null> {
+  return db.prepare(`SELECT id FROM media_articles WHERE canonical_url_hash = ?
+    UNION ALL
+    SELECT article_id AS id FROM media_article_identity_aliases WHERE canonical_url_hash = ?
+    LIMIT 1`).bind(hash, hash).first<{ id: number }>();
 }
 
 function conservativeManualSource(domain: string, name: string, sourceKey: string): SourceRow {
@@ -894,6 +923,630 @@ async function setArticleAuthor(request: Request, db: D1Database, id: number): P
     replayed: false, changed: true });
 }
 
+async function setArticlePublicationName(request: Request, db: D1Database, id: number): Promise<Response> {
+  const eventKey = `admin:publication-name:${requireIdempotencyKey(request)}`;
+  const requestedRevision = requiredArticleRevision(request);
+  const parsed = PublicationNameBody.safeParse(await readJson(request));
+  if (!parsed.success) throw new HttpError(400, 'invalid_article_publication_name_body');
+  const name = parsed.data.name.trim();
+  if (!name || [...name].length > 200 || /[\r\n\u2028\u2029\u0000-\u001f\u007f]/u.test(name)) {
+    throw new HttpError(400, 'invalid_article_publication_name');
+  }
+  const readEvent = () => db.prepare(`SELECT article_id, event_type, to_status, revision,
+      created_at, metadata_json FROM media_article_events WHERE event_key = ?`)
+    .bind(eventKey).first<{ article_id: number; event_type: string; to_status: string;
+      revision: number; created_at: string; metadata_json: string }>();
+  const replay = await readEvent();
+  if (replay) {
+    let audit: Record<string, unknown>;
+    try { audit = JSON.parse(replay.metadata_json) as Record<string, unknown>; }
+    catch { throw new HttpError(409, 'idempotency_key_conflict'); }
+    if (replay.article_id !== id || replay.event_type !== 'edited' || audit.field !== 'publisher' ||
+        audit.requested_revision !== requestedRevision || audit.after !== name) {
+      throw new HttpError(409, 'idempotency_key_conflict');
+    }
+    return articleDetail(db, id);
+  }
+  const current = await db.prepare(`SELECT id, status, publisher, publisher_name_manual,
+      publisher_attribution_source, revision
+    FROM media_articles WHERE id = ?`).bind(id).first<{
+      id: number; status: string; publisher: string; publisher_name_manual: number;
+      publisher_attribution_source: string; revision: number;
+    }>();
+  if (!current) throw new HttpError(404, 'article_not_found');
+  if (current.revision !== requestedRevision) throw new HttpError(409, 'article_revision_changed');
+  if (current.publisher === name && current.publisher_name_manual === 1) return articleDetail(db, id);
+
+  const now = new Date().toISOString();
+  const nextRevision = current.revision + 1;
+  const audit = JSON.stringify({ field: 'publisher', requested_revision: requestedRevision,
+    before: current.publisher, after: name, manual: true });
+  await db.batch([
+    db.prepare(`UPDATE media_articles SET publisher = ?, publisher_name_manual = 1,
+      publisher_attribution_source = 'operator_confirmed',
+      mutation_key = ?, revision = ?, updated_at = ?
+      WHERE id = ? AND revision = ? AND publisher IS ? AND publisher_name_manual = ?
+        AND NOT EXISTS (SELECT 1 FROM media_article_events WHERE event_key = ?)`)
+      .bind(name, eventKey, nextRevision, now, id, requestedRevision,
+        current.publisher, current.publisher_name_manual, eventKey),
+    db.prepare(`INSERT INTO media_article_events
+      (article_id, event_key, event_type, actor_type, from_status, to_status, revision,
+       created_at, metadata_json)
+      SELECT id, ?, 'edited', 'admin', status, status, revision, ?, ?
+      FROM media_articles WHERE id = ? AND revision = ? AND mutation_key = ?
+        AND NOT EXISTS (SELECT 1 FROM media_article_events WHERE event_key = ?)`)
+      .bind(eventKey, now, audit, id, nextRevision, eventKey, eventKey),
+    reconcileHomepageLatestSixStatement(db),
+  ]);
+  const event = await readEvent();
+  if (!event || event.article_id !== id) throw new HttpError(409, 'article_revision_changed');
+  return articleDetail(db, id);
+}
+
+type IdentityAliasProposal = { hash: string; url: string; type: 'superseded_canonical' | 'submitted_url' };
+type IdentityCorrectionSnapshot = {
+  article_id: number;
+  requested_revision: number;
+  old_source_key: string;
+  old_canonical_url: string;
+  old_canonical_url_hash: string;
+  old_original_url: string;
+  old_publisher: string;
+  old_publisher_name_manual: number;
+  image_policy: string;
+  target_source_key: string;
+  target_domain: string;
+  target_image_policy: SourceRow['image_policy'];
+  target_content_fetch_policy: SourceRow['content_fetch_policy'];
+  target_ai_content_policy: string;
+  target_search_index_policy: SourceRow['search_index_policy'];
+  target_canonical_url: string;
+  target_canonical_url_hash: string;
+  target_source_name: string;
+  target_publisher: string;
+  target_headline: string;
+  target_source_enabled: number;
+  target_discovery_method: string;
+  target_publication_policy: string;
+  preserve_manual_publisher: boolean;
+  target_publisher_manual: boolean;
+  target_publication_attribution_source: 'public_article_metadata' | 'operator_confirmed';
+  publication_name_confirmation_required: boolean;
+  create_source: boolean;
+  requested_url: string;
+  aliases: IdentityAliasProposal[];
+};
+
+function substackDisplayName(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const name = cleanText(value, 200);
+  return name && !hostnamePublisherLabel(name) && !genericSubstackPublisherName(name) ? name : null;
+}
+
+async function correctionConflict(db: D1Database, hash: string, articleId: number) {
+  return db.prepare(`SELECT id, title, canonical_url, status FROM media_articles
+    WHERE canonical_url_hash = ? AND id <> ?
+    UNION ALL
+    SELECT a.id, a.title, a.canonical_url, a.status FROM media_article_identity_aliases alias
+    JOIN media_articles a ON a.id = alias.article_id
+    WHERE alias.canonical_url_hash = ? AND a.id <> ?
+    LIMIT 1`).bind(hash, articleId, hash, articleId)
+    .first<{ id: number; title: string; canonical_url: string; status: string }>();
+}
+
+async function previewArticleIdentityCorrection(request: Request, db: D1Database,
+  articleId: number): Promise<Response> {
+  const requestKey = `admin:identity-preview:${requireIdempotencyKey(request)}`;
+  const requestedRevision = requiredArticleRevision(request);
+  const parsed = IdentityCorrectionPreviewBody.safeParse(await readJson(request));
+  if (!parsed.success) throw new HttpError(400, 'invalid_identity_correction_preview_body');
+  const replay = await db.prepare(`SELECT id, article_id, requested_revision, proposed_json,
+      before_json, evidence_json, status, expires_at
+    FROM media_article_identity_correction_previews WHERE request_key = ?`)
+    .bind(requestKey).first<Record<string, unknown>>();
+  if (replay) {
+    const proposed = JSON.parse(String(replay.proposed_json)) as IdentityCorrectionSnapshot;
+    if (Number(replay.article_id) !== articleId || Number(replay.requested_revision) !== requestedRevision ||
+        proposed.requested_url !== parsed.data.url) throw new HttpError(409, 'idempotency_key_conflict');
+    if (replay.status !== 'previewed' || Date.parse(String(replay.expires_at)) <= Date.now()) {
+      throw new HttpError(409, 'identity_correction_preview_expired');
+    }
+    return json({ identity_correction: { id: replay.id,
+      before: JSON.parse(String(replay.before_json)), after: proposed,
+      evidence: JSON.parse(String(replay.evidence_json)), expires_at: replay.expires_at,
+      requested_revision: requestedRevision, confirmation_required: true } });
+  }
+
+  const current = await db.prepare(`SELECT a.id, a.source_key, a.canonical_url, a.canonical_url_hash,
+      a.title,
+      a.original_url, a.publisher, a.publisher_name_manual, a.publisher_attribution_source,
+      a.image_policy, a.revision,
+      a.status, a.published_at, a.author, a.og_image_url, a.display_title,
+      s.name AS source_name, s.canonical_domain, s.image_policy AS source_image_policy,
+      s.content_fetch_policy AS source_content_fetch_policy, s.ai_content_policy AS source_ai_content_policy,
+      s.search_index_policy AS source_search_index_policy, s.enabled AS source_enabled,
+      s.discovery_method AS source_discovery_method, s.publication_policy AS source_publication_policy,
+      s.retired_at AS source_retired_at
+    FROM media_articles a JOIN media_sources s ON s.source_key = a.source_key WHERE a.id = ?`)
+    .bind(articleId).first<Record<string, unknown>>();
+  if (!current) throw new HttpError(404, 'article_not_found');
+  if (Number(current.revision) !== requestedRevision) throw new HttpError(409, 'article_revision_changed');
+  const oldSource = { source_key: String(current.source_key), canonical_domain: String(current.canonical_domain) };
+  if (!isSubstackPublisherDomain(oldSource) ||
+      !(isSubstackInboxUrl(current.canonical_url, oldSource) || isSubstackInboxUrl(current.original_url, oldSource))) {
+    throw new HttpError(409, 'identity_correction_not_legacy_substack');
+  }
+
+  const identity = await sourceForUrl(db, parsed.data.url);
+  const sourceKey = identity.source?.source_key ??
+    `manual-${(await canonicalUrlHash(identity.domain)).slice(0, 12)}`;
+  const source = identity.source ?? conservativeManualSource(identity.domain, identity.domain, sourceKey);
+  if (!verifiedSubstackUrl(identity.canonicalUrl, source)) {
+    throw new HttpError(409, 'substack_public_article_url_required');
+  }
+  await requirePublisherDomainAllowed(db, String(current.canonical_url));
+  await requirePublisherDomainAllowed(db, String(current.original_url));
+  if (current.image_policy === 'local_copy_permitted' && source.image_policy !== 'local_copy_permitted' ||
+      current.image_policy === 'remote_preview' && source.image_policy === 'blocked') {
+    throw new HttpError(409, 'identity_correction_source_image_policy_conflict');
+  }
+  if (current.source_content_fetch_policy === 'article_body_allowed' &&
+      source.content_fetch_policy !== 'article_body_allowed' ||
+      current.source_ai_content_policy === 'article_body_allowed' &&
+      source.ai_content_policy !== 'article_body_allowed' ||
+      current.source_search_index_policy === 'feed_body_text' &&
+      source.search_index_policy !== 'feed_body_text') {
+    throw new HttpError(409, 'identity_correction_source_permissions_conflict');
+  }
+  await requirePublisherDomainAllowed(db, identity.canonicalUrl);
+  await requirePublisherDomainAllowed(db, parsed.data.url);
+  const conflict = await correctionConflict(db, identity.hash, articleId);
+  if (conflict) return json({ error: 'identity_correction_duplicate',
+    identity_correction: { before: { source_key: current.source_key, source_name: current.source_name,
+      canonical_url: current.canonical_url, publisher: current.publisher },
+      after: { source_key: source.source_key, source_name: source.name,
+        canonical_url: identity.canonicalUrl, publisher: null } },
+    conflict: { ...conflict, action: 'open_existing_article' } }, 409);
+  const candidateConflict = await db.prepare(`SELECT promoted_article_id FROM media_gdelt_candidates
+    WHERE canonical_url_hash = ? AND promoted_article_id IS NOT NULL AND promoted_article_id <> ? LIMIT 1`)
+    .bind(identity.hash, articleId).first<{ promoted_article_id: number }>();
+  if (candidateConflict) return json({ error: 'identity_correction_duplicate',
+    conflict: { article_id: candidateConflict.promoted_article_id, action: 'review_existing_identity' } }, 409);
+  const work = await db.prepare(`SELECT lease_token, reconcile_pending FROM media_article_metadata_work
+    WHERE article_id = ?`).bind(articleId)
+    .first<{ lease_token: string | null; reconcile_pending: number }>();
+  if (work?.lease_token || work?.reconcile_pending) {
+    throw new HttpError(409, 'identity_correction_metadata_work_in_progress');
+  }
+  const admission = await db.prepare(`SELECT canonical_url_hash FROM media_publisher_admission_deferrals
+    WHERE canonical_url_hash IN (?, ?) LIMIT 1`).bind(current.canonical_url_hash, identity.hash)
+    .first<{ canonical_url_hash: string }>();
+  if (admission) throw new HttpError(409, 'identity_correction_admission_state');
+
+  let metadata: PublisherMetadata;
+  try {
+    metadata = await fetchMetadata(db, articleId,
+      { canonical_url: identity.canonicalUrl, original_url: identity.canonicalUrl }, source,
+      { title: String(current.title ?? ''), author: current.author as string | null,
+        published_at: current.published_at as string | null,
+        image_url: current.og_image_url as string | null,
+        display_title: current.display_title as string | null, fresh: true, verifyAccess: true,
+        revalidate: true, needAuthor: false, needDate: false, needImage: false });
+  } catch {
+    throw new HttpError(409, 'identity_correction_public_article_unverified');
+  }
+  const proposedHeadline = cleanText(metadata.explicit_headline, 1000);
+  if (!verifiedSubstackPublicArticle(metadata) || !proposedHeadline) {
+    throw new HttpError(409, 'identity_correction_public_article_unverified');
+  }
+
+  const manualPublisher = Number(current.publisher_name_manual) === 1
+    ? substackDisplayName(current.publisher) : null;
+  const extractedPublisher = metadata.publisher_attribution_source === 'public_article_metadata'
+    ? substackDisplayName(metadata.publisher) : null;
+  const configuredPublisher = metadata.publisher_attribution_source === 'configured_source'
+    ? substackDisplayName(metadata.publisher) : identity.source ? substackDisplayName(identity.source.name) : null;
+  const publisher = manualPublisher ?? extractedPublisher ?? configuredPublisher;
+  if (!publisher) throw new HttpError(409, 'identity_correction_publication_name_unverified');
+  const publicationNameConfirmationRequired = !manualPublisher && !extractedPublisher && Boolean(configuredPublisher);
+  const existingKey = await db.prepare(`SELECT source_key, canonical_domain, retired_at FROM media_sources
+    WHERE source_key = ?`).bind(sourceKey).first<{
+      source_key: string; canonical_domain: string; retired_at: string | null;
+    }>();
+  if (!identity.source && existingKey && (existingKey.canonical_domain !== identity.domain || existingKey.retired_at)) {
+    throw new HttpError(409, 'identity_correction_source_key_conflict');
+  }
+
+  const aliases = new Map<string, IdentityAliasProposal>();
+  for (const [url, type] of [[String(current.canonical_url), 'superseded_canonical'],
+    [String(current.original_url), 'submitted_url']] as const) {
+    try {
+      if (!isSubstackPublisherDomain(safeHostname(url))) continue;
+      const hash = url === String(current.canonical_url)
+        ? String(current.canonical_url_hash)
+        : await canonicalUrlHash(canonicalizeUrl(url, safeHostname(url)));
+      if (hash !== identity.hash) aliases.set(hash, { hash, url, type });
+    } catch { /* Preserve only safe HTTPS Substack URLs as aliases. */ }
+  }
+  for (const alias of aliases.values()) {
+    const collision = await correctionConflict(db, alias.hash, articleId);
+    if (collision) return json({ error: 'identity_correction_duplicate',
+      identity_correction: { before: { source_key: current.source_key, source_name: current.source_name,
+        canonical_url: current.canonical_url, publisher: current.publisher },
+        after: { source_key: source.source_key, source_name: source.name,
+          canonical_url: identity.canonicalUrl, publisher: null } },
+      conflict: { ...collision, alias_url: alias.url, action: 'open_existing_article' } }, 409);
+  }
+  const aliasCandidateConflict = await db.prepare(`SELECT canonical_url_hash, promoted_article_id
+    FROM media_gdelt_candidates WHERE canonical_url_hash IN
+      (SELECT json_extract(value, '$.hash') FROM json_each(?))
+      AND promoted_article_id IS NOT NULL AND promoted_article_id <> ? LIMIT 1`)
+    .bind(JSON.stringify([...aliases.values()]), articleId)
+    .first<{ canonical_url_hash: string; promoted_article_id: number }>();
+  if (aliasCandidateConflict) return json({ error: 'identity_correction_duplicate',
+    identity_correction: { before: { id: articleId, source_key: current.source_key,
+      source_name: current.source_name, title: current.title,
+      canonical_url: current.canonical_url, publisher: current.publisher },
+      after: { source_key: source.source_key, source_name: source.name,
+        canonical_url: identity.canonicalUrl, publisher } },
+    conflict: { article_id: aliasCandidateConflict.promoted_article_id,
+      canonical_url_hash: aliasCandidateConflict.canonical_url_hash, action: 'review_existing_identity' } }, 409);
+  if (!aliases.size) throw new HttpError(409, 'identity_correction_provenance_unavailable');
+
+  const now = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + 20 * 60 * 1000).toISOString();
+  const correctionId = crypto.randomUUID();
+  const before = { id: articleId, revision: requestedRevision, source_key: current.source_key,
+    source_name: current.source_name, canonical_url: current.canonical_url,
+    canonical_domain: current.canonical_domain,
+    canonical_url_hash: current.canonical_url_hash, original_url: current.original_url,
+    source_enabled: current.source_enabled, source_discovery_method: current.source_discovery_method,
+    source_publication_policy: current.source_publication_policy,
+    source_image_policy: current.source_image_policy,
+    source_content_fetch_policy: current.source_content_fetch_policy,
+    source_ai_content_policy: current.source_ai_content_policy,
+    source_search_index_policy: current.source_search_index_policy,
+    source_retired_at: current.source_retired_at,
+    title: current.title, publisher: current.publisher,
+    publisher_attribution_source: current.publisher_attribution_source,
+    status: current.status, image_policy: current.image_policy };
+  const proposed: IdentityCorrectionSnapshot = { article_id: articleId,
+    requested_revision: requestedRevision, old_source_key: String(current.source_key),
+    old_canonical_url: String(current.canonical_url),
+    old_canonical_url_hash: String(current.canonical_url_hash),
+    old_original_url: String(current.original_url), old_publisher: String(current.publisher),
+    old_publisher_name_manual: Number(current.publisher_name_manual), image_policy: String(current.image_policy),
+    target_source_key: sourceKey, target_domain: identity.domain,
+    target_image_policy: source.image_policy, target_content_fetch_policy: source.content_fetch_policy,
+    target_ai_content_policy: source.ai_content_policy,
+    target_search_index_policy: source.search_index_policy,
+    target_canonical_url: identity.canonicalUrl, target_canonical_url_hash: identity.hash,
+    target_source_name: identity.source?.name ?? publisher, target_publisher: publisher,
+    target_headline: proposedHeadline,
+    target_source_enabled: Number(identity.source?.enabled ?? 0),
+    target_discovery_method: String(identity.source?.discovery_method ?? 'deferred'),
+    target_publication_policy: String(identity.source?.publication_policy ?? 'manual'),
+    preserve_manual_publisher: Boolean(manualPublisher),
+    target_publisher_manual: Boolean(manualPublisher) || publicationNameConfirmationRequired,
+    target_publication_attribution_source: manualPublisher || publicationNameConfirmationRequired
+      ? 'operator_confirmed' : 'public_article_metadata',
+    publication_name_confirmation_required: publicationNameConfirmationRequired,
+    create_source: identity.source === null, requested_url: parsed.data.url,
+    aliases: [...aliases.values()] };
+  const evidence = { method: 'shared_bounded_publisher_metadata', public_article_verified: true,
+    identity_diagnostic: metadata.identity_diagnostic ?? null,
+    access_identity_verified: metadata.access_identity_verified === true,
+    proposed_headline: proposedHeadline,
+    same_article_corroboration_required: true,
+    headline_match_is_not_identity_proof: true,
+    publication_name: publisher,
+    publication_name_source: manualPublisher ? 'operator_confirmed_existing_name'
+      : extractedPublisher ? 'verified_public_article_metadata'
+        : configuredPublisher ? 'configured_publication_source' : 'unavailable',
+    publication_name_confirmation_required: publicationNameConfirmationRequired,
+    publication_name_manual_preserved: Boolean(manualPublisher), checked_at: metadata.checked_at };
+  await db.prepare(`INSERT INTO media_article_identity_correction_previews
+    (id, article_id, request_key, requested_revision, before_json, proposed_json,
+      evidence_json, status, created_at, expires_at)
+    SELECT ?, ?, ?, ?, ?, ?, ?, 'previewed', ?, ?
+    WHERE EXISTS (SELECT 1 FROM media_articles WHERE id = ? AND revision = ?
+      AND source_key = ? AND canonical_url = ? AND canonical_url_hash = ?)
+      AND NOT EXISTS (SELECT 1 FROM media_article_events WHERE event_key = ?)`)
+    .bind(correctionId, articleId, requestKey, requestedRevision, JSON.stringify(before),
+      JSON.stringify(proposed), JSON.stringify(evidence), now, expiresAt, articleId,
+      requestedRevision, current.source_key, current.canonical_url, current.canonical_url_hash,
+      requestKey).run();
+  const saved = await db.prepare(`SELECT id, article_id, requested_revision, before_json,
+      proposed_json, evidence_json, status, expires_at FROM media_article_identity_correction_previews
+    WHERE request_key = ?`).bind(requestKey).first<Record<string, unknown>>();
+  if (!saved) throw new HttpError(409, 'article_revision_changed');
+  return json({ identity_correction: { id: saved.id,
+    before: JSON.parse(String(saved.before_json)), after: JSON.parse(String(saved.proposed_json)),
+    evidence: JSON.parse(String(saved.evidence_json)), expires_at: saved.expires_at,
+    requested_revision: saved.requested_revision, confirmation_required: true } });
+}
+
+async function applyArticleIdentityCorrection(request: Request, db: D1Database,
+  articleId: number, correctionId: string): Promise<Response> {
+  const requestKey = `admin:identity-correction:${requireIdempotencyKey(request)}`;
+  const requestedRevision = requiredArticleRevision(request);
+  const parsed = IdentityCorrectionApplyBody.safeParse(await readJson(request));
+  if (!parsed.success) throw new HttpError(400, 'invalid_identity_correction_apply_body');
+  const eventKey = requestKey;
+  const replay = await db.prepare(`SELECT article_id, event_type, metadata_json FROM media_article_events
+    WHERE event_key = ?`).bind(eventKey).first<{ article_id: number; event_type: string; metadata_json: string }>();
+  if (replay) {
+    let audit: Record<string, unknown>;
+    try { audit = JSON.parse(replay.metadata_json) as Record<string, unknown>; }
+    catch { throw new HttpError(409, 'idempotency_key_conflict'); }
+    if (replay.article_id !== articleId || replay.event_type !== 'edited' ||
+        audit.operation !== 'identity_correction' || audit.correction_id !== correctionId ||
+        audit.requested_revision !== requestedRevision ||
+        audit.same_article_confirmed !== parsed.data.same_article_confirmed ||
+        audit.publication_name_confirmed !== (parsed.data.publication_name_confirmed === true)) {
+      throw new HttpError(409, 'idempotency_key_conflict');
+    }
+    await refreshArticleSyndication(db, articleId);
+    return articleDetail(db, articleId);
+  }
+  const action = await db.prepare(`SELECT * FROM media_article_identity_correction_previews
+    WHERE id = ? AND article_id = ?`).bind(correctionId, articleId)
+    .first<Record<string, unknown>>();
+  if (!action) throw new HttpError(404, 'identity_correction_preview_not_found');
+  if (action.status !== 'previewed' || Date.parse(String(action.expires_at)) <= Date.now()) {
+    if (action.status === 'previewed') await db.prepare(`UPDATE media_article_identity_correction_previews
+      SET status = 'expired' WHERE id = ? AND status = 'previewed'`).bind(correctionId).run();
+    throw new HttpError(409, 'identity_correction_preview_expired');
+  }
+  if (Number(action.requested_revision) !== requestedRevision) {
+    throw new HttpError(409, 'article_revision_changed');
+  }
+  let correctionEvidence: Record<string, unknown>;
+  try { correctionEvidence = JSON.parse(String(action.evidence_json)) as Record<string, unknown>; }
+  catch { throw new HttpError(409, 'identity_correction_preview_invalid'); }
+  if (correctionEvidence.public_article_verified !== true ||
+      correctionEvidence.same_article_corroboration_required !== true ||
+      correctionEvidence.headline_match_is_not_identity_proof !== true) {
+    throw new HttpError(409, 'identity_correction_preview_invalid');
+  }
+  const before = JSON.parse(String(action.before_json)) as Record<string, unknown>;
+  const proposed = JSON.parse(String(action.proposed_json)) as IdentityCorrectionSnapshot;
+  const current = await db.prepare(`SELECT a.id, a.revision, a.source_key, a.canonical_url,
+      a.canonical_url_hash, a.original_url, a.publisher, a.publisher_name_manual,
+      a.publisher_attribution_source,
+      a.status, a.image_policy, s.name AS source_name, s.canonical_domain AS source_domain,
+      s.image_policy AS source_image_policy, s.content_fetch_policy AS source_content_fetch_policy,
+      s.ai_content_policy AS source_ai_content_policy, s.search_index_policy AS source_search_index_policy,
+      s.enabled AS source_enabled, s.discovery_method AS source_discovery_method,
+      s.publication_policy AS source_publication_policy, s.retired_at AS source_retired_at
+    FROM media_articles a JOIN media_sources s ON s.source_key = a.source_key WHERE a.id = ?`)
+    .bind(articleId).first<Record<string, unknown>>();
+  if (!current) throw new HttpError(404, 'article_not_found');
+  if (Number(current.revision) !== requestedRevision || current.source_key !== before.source_key ||
+      current.canonical_url !== before.canonical_url || current.canonical_url_hash !== before.canonical_url_hash ||
+      current.original_url !== before.original_url || current.publisher !== before.publisher ||
+      current.publisher_attribution_source !== before.publisher_attribution_source ||
+      Number(current.publisher_name_manual) !== proposed.old_publisher_name_manual ||
+      current.image_policy !== proposed.image_policy || current.source_name !== before.source_name ||
+      current.source_domain !== before.canonical_domain || current.source_image_policy !== before.source_image_policy ||
+      current.source_content_fetch_policy !== before.source_content_fetch_policy ||
+      current.source_ai_content_policy !== before.source_ai_content_policy ||
+      current.source_search_index_policy !== before.source_search_index_policy ||
+      Number(current.source_enabled) !== Number(before.source_enabled) ||
+      current.source_discovery_method !== before.source_discovery_method ||
+      current.source_publication_policy !== before.source_publication_policy ||
+      current.source_retired_at !== before.source_retired_at) throw new HttpError(409, 'article_revision_changed');
+  const currentSource = await loadSource(db, String(current.source_key));
+  if (!currentSource || !isSubstackPublisherDomain(currentSource) ||
+      !(isSubstackInboxUrl(current.canonical_url, currentSource) || isSubstackInboxUrl(current.original_url, currentSource))) {
+    throw new HttpError(409, 'identity_correction_not_legacy_substack');
+  }
+  await requirePublisherDomainAllowed(db, String(current.canonical_url));
+  await requirePublisherDomainAllowed(db, String(current.original_url));
+  await requirePublisherDomainAllowed(db, proposed.target_canonical_url);
+  await requirePublisherDomainAllowed(db, proposed.requested_url);
+  if (!parsed.data.same_article_confirmed) throw new HttpError(409, 'identity_correction_same_article_confirmation_required');
+  if (proposed.publication_name_confirmation_required && parsed.data.publication_name_confirmed !== true) {
+    throw new HttpError(409, 'identity_correction_publication_name_confirmation_required');
+  }
+
+  const conflict = await correctionConflict(db, proposed.target_canonical_url_hash, articleId);
+  if (conflict) return json({ error: 'identity_correction_duplicate',
+    identity_correction: { before, after: proposed },
+    conflict: { ...conflict, action: 'open_existing_article' } }, 409);
+  for (const alias of proposed.aliases) {
+    const aliasConflict = await correctionConflict(db, alias.hash, articleId);
+    if (aliasConflict) return json({ error: 'identity_correction_duplicate',
+      identity_correction: { before, after: proposed },
+      conflict: { ...aliasConflict, alias_url: alias.url, action: 'open_existing_article' } }, 409);
+  }
+  const candidateConflict = await db.prepare(`SELECT promoted_article_id FROM media_gdelt_candidates
+    WHERE canonical_url_hash = ? AND promoted_article_id IS NOT NULL AND promoted_article_id <> ? LIMIT 1`)
+    .bind(proposed.target_canonical_url_hash, articleId).first<{ promoted_article_id: number }>();
+  if (candidateConflict) return json({ error: 'identity_correction_duplicate',
+    conflict: { article_id: candidateConflict.promoted_article_id, action: 'review_existing_identity' } }, 409);
+  const aliasCandidateConflict = await db.prepare(`SELECT canonical_url_hash, promoted_article_id
+    FROM media_gdelt_candidates WHERE canonical_url_hash IN
+      (SELECT json_extract(value, '$.hash') FROM json_each(?))
+      AND promoted_article_id IS NOT NULL AND promoted_article_id <> ? LIMIT 1`)
+    .bind(JSON.stringify(proposed.aliases), articleId)
+    .first<{ canonical_url_hash: string; promoted_article_id: number }>();
+  if (aliasCandidateConflict) return json({ error: 'identity_correction_duplicate',
+    identity_correction: { before, after: proposed },
+    conflict: { article_id: aliasCandidateConflict.promoted_article_id,
+      canonical_url_hash: aliasCandidateConflict.canonical_url_hash, action: 'review_existing_identity' } }, 409);
+  const work = await db.prepare(`SELECT lease_token, reconcile_pending FROM media_article_metadata_work
+    WHERE article_id = ?`).bind(articleId)
+    .first<{ lease_token: string | null; reconcile_pending: number }>();
+  if (work?.lease_token || work?.reconcile_pending) {
+    throw new HttpError(409, 'identity_correction_metadata_work_in_progress');
+  }
+  const admission = await db.prepare(`SELECT canonical_url_hash FROM media_publisher_admission_deferrals
+    WHERE canonical_url_hash IN (?, ?) OR canonical_url_hash IN
+      (SELECT json_extract(value, '$.hash') FROM json_each(?)) LIMIT 1`)
+    .bind(current.canonical_url_hash, proposed.target_canonical_url_hash, JSON.stringify(proposed.aliases))
+    .first<{ canonical_url_hash: string }>();
+  if (admission) throw new HttpError(409, 'identity_correction_admission_state');
+  const targetSource = await db.prepare(`SELECT source_key, canonical_domain, retired_at,
+      enabled, discovery_method, publication_policy, image_policy, content_fetch_policy,
+      ai_content_policy, search_index_policy
+    FROM media_sources WHERE source_key = ?`)
+    .bind(proposed.target_source_key).first<{ source_key: string; canonical_domain: string;
+      retired_at: string | null; enabled: number; discovery_method: string; publication_policy: string;
+      image_policy: string; content_fetch_policy: string; ai_content_policy: string;
+      search_index_policy: string }>();
+  if (targetSource && (targetSource.retired_at || targetSource.canonical_domain !== proposed.target_domain ||
+      targetSource.image_policy !== proposed.target_image_policy ||
+      targetSource.content_fetch_policy !== proposed.target_content_fetch_policy ||
+      targetSource.ai_content_policy !== proposed.target_ai_content_policy ||
+      targetSource.search_index_policy !== proposed.target_search_index_policy ||
+      targetSource.enabled !== proposed.target_source_enabled ||
+      targetSource.discovery_method !== proposed.target_discovery_method ||
+      targetSource.publication_policy !== proposed.target_publication_policy ||
+      !(targetSource.enabled === 1 || targetSource.discovery_method === 'deferred' &&
+        targetSource.publication_policy === 'manual'))) {
+    throw new HttpError(409, 'identity_correction_source_policy_conflict');
+  }
+  if (proposed.create_source && targetSource) throw new HttpError(409, 'identity_correction_source_changed');
+  if (!proposed.create_source && !targetSource) throw new HttpError(409, 'identity_correction_source_changed');
+
+  const now = new Date().toISOString();
+  const aliasesJson = JSON.stringify(proposed.aliases);
+  const audit = JSON.stringify({ operation: 'identity_correction', correction_id: correctionId,
+    requested_revision: requestedRevision,
+    same_article_confirmed: parsed.data.same_article_confirmed,
+    publication_name_confirmed: parsed.data.publication_name_confirmed === true,
+    publication_name_attribution_source: proposed.target_publication_attribution_source,
+    before: { source_key: current.source_key, canonical_url: current.canonical_url,
+      canonical_url_hash: current.canonical_url_hash, original_url: current.original_url,
+      publisher: current.publisher, publisher_attribution_source: current.publisher_attribution_source },
+    after: { source_key: proposed.target_source_key, canonical_url: proposed.target_canonical_url,
+      canonical_url_hash: proposed.target_canonical_url_hash,
+      original_url: proposed.target_canonical_url, publisher: proposed.target_publisher,
+      publisher_attribution_source: proposed.target_publication_attribution_source },
+    preserved_aliases: proposed.aliases.map(alias => ({ url: alias.url, type: alias.type })) });
+  const correctionGuardSql = `EXISTS (SELECT 1 FROM media_articles a
+    JOIN media_sources old_source ON old_source.source_key = a.source_key
+    WHERE a.id = ? AND a.revision = ? AND a.source_key = ? AND a.canonical_url = ?
+      AND a.canonical_url_hash = ? AND a.original_url = ? AND a.publisher IS ?
+      AND a.publisher_name_manual = ? AND a.publisher_attribution_source = ? AND a.image_policy = ?
+      AND old_source.name = ? AND old_source.canonical_domain = ?
+      AND old_source.image_policy = ? AND old_source.content_fetch_policy = ?
+      AND old_source.ai_content_policy = ? AND old_source.search_index_policy = ?
+      AND old_source.enabled = ? AND old_source.discovery_method = ?
+      AND old_source.publication_policy = ? AND old_source.retired_at IS ?
+      AND NOT EXISTS (SELECT 1 FROM media_article_metadata_work w
+        WHERE w.article_id = a.id AND (w.lease_token IS NOT NULL OR w.reconcile_pending = 1))
+      AND NOT EXISTS (SELECT 1 FROM media_publisher_admission_deferrals d
+        WHERE d.canonical_url_hash IN (?, ?) OR d.canonical_url_hash IN
+          (SELECT json_extract(value, '$.hash') FROM json_each(?)))
+      AND NOT EXISTS (SELECT 1 FROM media_articles other
+        WHERE other.canonical_url_hash = ? AND other.id <> a.id)
+      AND NOT EXISTS (SELECT 1 FROM media_article_identity_aliases other_alias
+        WHERE other_alias.canonical_url_hash = ? AND other_alias.article_id <> a.id)
+      AND NOT EXISTS (SELECT 1 FROM json_each(?) proposed_alias
+        JOIN media_articles other ON other.canonical_url_hash = json_extract(proposed_alias.value, '$.hash')
+        WHERE other.id <> a.id)
+      AND NOT EXISTS (SELECT 1 FROM json_each(?) proposed_alias
+        JOIN media_article_identity_aliases other_alias
+          ON other_alias.canonical_url_hash = json_extract(proposed_alias.value, '$.hash')
+        WHERE other_alias.article_id <> a.id)
+      AND NOT EXISTS (SELECT 1 FROM media_gdelt_candidates c
+        WHERE c.promoted_article_id IS NOT NULL AND c.promoted_article_id <> a.id
+          AND (c.canonical_url_hash = ? OR c.canonical_url_hash IN
+            (SELECT json_extract(value, '$.hash') FROM json_each(?))))
+      AND EXISTS (SELECT 1 FROM media_article_identity_correction_previews p
+        WHERE p.id = ? AND p.article_id = a.id AND p.status = 'previewed'
+          AND p.requested_revision = ? AND p.expires_at > ?
+          AND json_extract(p.evidence_json, '$.public_article_verified') = 1
+          AND json_extract(p.evidence_json, '$.same_article_corroboration_required') = 1
+          AND json_extract(p.evidence_json, '$.headline_match_is_not_identity_proof') = 1)
+      AND NOT EXISTS (SELECT 1 FROM media_article_events e WHERE e.event_key = ?)
+      AND ${publisherAdmissionSql([proposed.old_canonical_url, proposed.old_original_url,
+        proposed.target_canonical_url, proposed.requested_url])})`;
+  const correctionGuardBindings = [articleId, requestedRevision, proposed.old_source_key,
+    proposed.old_canonical_url, proposed.old_canonical_url_hash, proposed.old_original_url,
+    proposed.old_publisher, proposed.old_publisher_name_manual, before.publisher_attribution_source,
+    proposed.image_policy,
+    before.source_name, before.canonical_domain, before.source_image_policy,
+    before.source_content_fetch_policy, before.source_ai_content_policy, before.source_search_index_policy,
+    before.source_enabled, before.source_discovery_method,
+    before.source_publication_policy, before.source_retired_at,
+    proposed.old_canonical_url_hash, proposed.target_canonical_url_hash, aliasesJson,
+    proposed.target_canonical_url_hash, proposed.target_canonical_url_hash, aliasesJson, aliasesJson,
+    proposed.target_canonical_url_hash, aliasesJson, correctionId, requestedRevision, now, eventKey];
+  const statements: D1PreparedStatement[] = [];
+  if (proposed.create_source) {
+    statements.push(db.prepare(`INSERT INTO media_sources
+      (source_key, name, canonical_domain, source_type, enabled, publication_policy,
+       review_level, priority, discovery_method, discovery_config_json,
+       content_fetch_policy, ai_content_policy, image_policy, search_index_policy,
+       created_at, updated_at)
+      SELECT ?, ?, ?, 'publisher', 0, 'manual', 'enhanced', 50, 'deferred',
+        '{"retain_excerpt":false}', ?, ?, ?, ?, ?, ?
+      WHERE NOT EXISTS (SELECT 1 FROM media_sources WHERE source_key = ?)
+        AND ${correctionGuardSql}
+      `).bind(proposed.target_source_key, proposed.target_source_name, proposed.target_domain,
+        proposed.target_content_fetch_policy, proposed.target_ai_content_policy,
+        proposed.target_image_policy, proposed.target_search_index_policy, now, now,
+        proposed.target_source_key, ...correctionGuardBindings));
+  }
+  statements.push(db.prepare(`UPDATE media_articles SET source_key = ?, canonical_url = ?,
+      canonical_url_hash = ?, original_url = ?,
+      publisher = CASE WHEN ? = 1 THEN publisher ELSE ? END,
+      publisher_attribution_source = ?,
+      publisher_name_manual = ?,
+      identity_manual = 1, mutation_key = ?, revision = revision + 1, updated_at = ?
+    WHERE ${correctionGuardSql}
+      AND EXISTS (SELECT 1 FROM media_sources s WHERE s.source_key = ?
+        AND s.retired_at IS NULL AND s.canonical_domain = ? AND s.image_policy = ?
+        AND s.content_fetch_policy = ? AND s.ai_content_policy = ?
+        AND s.search_index_policy = ? AND s.enabled = ?
+        AND s.discovery_method = ? AND s.publication_policy = ?
+        AND (s.enabled = 1 OR (s.discovery_method = 'deferred' AND s.publication_policy = 'manual')))`)
+    .bind(proposed.target_source_key, proposed.target_canonical_url, proposed.target_canonical_url_hash,
+      proposed.target_canonical_url, Number(proposed.preserve_manual_publisher),
+      proposed.target_publisher, proposed.target_publication_attribution_source,
+      Number(proposed.target_publisher_manual), eventKey, now,
+      ...correctionGuardBindings,
+      proposed.target_source_key, proposed.target_domain, proposed.target_image_policy,
+      proposed.target_content_fetch_policy, proposed.target_ai_content_policy,
+      proposed.target_search_index_policy, proposed.target_source_enabled,
+      proposed.target_discovery_method, proposed.target_publication_policy));
+  statements.push(db.prepare(`INSERT INTO media_article_identity_aliases
+      (canonical_url_hash, alias_url, article_id, correction_id, alias_type, verified_at)
+    SELECT json_extract(alias.value, '$.hash'), json_extract(alias.value, '$.url'), ?, ?,
+      json_extract(alias.value, '$.type'), ?
+    FROM json_each(?) alias WHERE changes() = 1`)
+    .bind(articleId, correctionId, now, aliasesJson));
+  statements.push(db.prepare(`INSERT INTO media_article_events
+      (article_id, event_key, event_type, actor_type, from_status, to_status, revision,
+       created_at, metadata_json)
+    SELECT id, ?, 'edited', 'admin', status, status, revision, ?, ?
+    FROM media_articles WHERE id = ? AND revision = ? AND mutation_key = ?
+      AND NOT EXISTS (SELECT 1 FROM media_article_events WHERE event_key = ?)
+      AND EXISTS (SELECT 1 FROM media_article_identity_aliases WHERE correction_id = ? AND article_id = ?)`)
+    .bind(eventKey, now, audit, articleId, requestedRevision + 1, eventKey, eventKey, correctionId, articleId));
+  statements.push(db.prepare(`UPDATE media_article_identity_correction_previews
+    SET status = 'applied', applied_at = ? WHERE id = ? AND status = 'previewed'
+      AND EXISTS (SELECT 1 FROM media_article_events WHERE event_key = ? AND article_id = ?)`)
+    .bind(now, correctionId, eventKey, articleId));
+  statements.push(reconcileHomepageLatestSixStatement(db));
+  await db.batch(statements);
+  const event = await db.prepare(`SELECT article_id FROM media_article_events WHERE event_key = ?`)
+    .bind(eventKey).first<{ article_id: number }>();
+  if (!event || event.article_id !== articleId) {
+    const latest = await db.prepare(`SELECT revision, canonical_url FROM media_articles WHERE id = ?`)
+      .bind(articleId).first<{ revision: number; canonical_url: string }>();
+    if (latest?.canonical_url !== proposed.target_canonical_url || latest.revision !== requestedRevision + 1) {
+      throw new HttpError(409, 'identity_correction_conflict');
+    }
+    throw new HttpError(409, 'identity_correction_audit_conflict');
+  }
+  await refreshArticleSyndication(db, articleId);
+  return articleDetail(db, articleId);
+}
+
 async function setArticlePublishedAt(request: Request, db: D1Database, id: number): Promise<Response> {
   const eventKey = `admin:published-at:${requireIdempotencyKey(request)}`;
   const parsed = ArticlePublishedAtBody.safeParse(await readJson(request));
@@ -1109,7 +1762,12 @@ async function listArticles(db: D1Database, search: URLSearchParams): Promise<Re
     LEFT JOIN media_article_possible_duplicates possible_duplicate
       ON possible_duplicate.article_id = a.id
     LEFT JOIN media_publisher_admission_deferrals d
-      ON d.canonical_url_hash = a.canonical_url_hash AND d.released_at IS NULL
+      ON d.canonical_url_hash = (SELECT candidate.canonical_url_hash
+        FROM media_publisher_admission_deferrals candidate
+        WHERE candidate.released_at IS NULL AND (candidate.canonical_url_hash = a.canonical_url_hash OR EXISTS (
+          SELECT 1 FROM media_article_identity_aliases alias
+          WHERE alias.canonical_url_hash = candidate.canonical_url_hash AND alias.article_id = a.id))
+        ORDER BY candidate.last_seen_at DESC LIMIT 1)
     LEFT JOIN media_article_local_images li ON li.article_id = a.id
     ${grouped ? '' : [filter, seek ? `${filter ? 'AND' : 'WHERE'} ${seek}` : ''].join(' ')}
     ORDER BY ${spec.expression} ${spec.direction}, a.id ${spec.direction} ${grouped ? '' : 'LIMIT ?'}`;
@@ -1263,13 +1921,16 @@ async function lookupArticle(request: Request, db: D1Database): Promise<Response
   const parsed = LookupBody.safeParse(await readJson(request));
   if (!parsed.success) throw new HttpError(400, 'invalid_lookup_body');
   const identity = await sourceForUrl(db, parsed.data.url);
-  const existing = await db.prepare('SELECT id FROM media_articles WHERE canonical_url_hash = ?')
-    .bind(identity.hash).first<{ id: number }>();
+  const existing = await articleByCanonicalOrAliasHash(db, identity.hash);
   if (existing) return articleDetail(db, existing.id);
-  await requirePublisherDomainAllowed(db, identity.canonicalUrl);
-  await requirePublisherDomainAllowed(db, parsed.data.url);
   const sourceKey = identity.source?.source_key ?? `manual-${(await canonicalUrlHash(identity.domain)).slice(0, 12)}`;
   const source = identity.source ?? conservativeManualSource(identity.domain, identity.domain, sourceKey);
+  const substack = isSubstackPublisherDomain(source);
+  if (substack && !verifiedSubstackUrl(identity.canonicalUrl, source)) {
+    throw new HttpError(409, 'substack_public_article_url_required');
+  }
+  await requirePublisherDomainAllowed(db, identity.canonicalUrl);
+  await requirePublisherDomainAllowed(db, parsed.data.url);
   let metadata: PublisherMetadata | null = null;
   let metadataError: string | null = null;
   const article = { canonical_url: identity.canonicalUrl, original_url: parsed.data.url };
@@ -1277,7 +1938,10 @@ async function lookupArticle(request: Request, db: D1Database): Promise<Response
   if (existingHold) return json({ existing: false, can_add: false, can_add_approved: false,
     admission_hold: existingHold });
   const targets: string[] = [];
-  try { metadata = await fetchMetadata(db, null, article, source, undefined, url => targets.push(url)); }
+  try { metadata = await fetchMetadata(db, null, article, source,
+    substack ? { title: '', author: null, published_at: null, image_url: null,
+      verifyAccess: true, needAuthor: false, needDate: false, needImage: false } : undefined,
+    url => targets.push(url)); }
   catch (error) {
     if (error instanceof HttpError && error.message.startsWith('publisher_domain_blocked:')) throw error;
     metadataError = error instanceof HttpError ? error.message : 'metadata_unavailable';
@@ -1291,10 +1955,27 @@ async function lookupArticle(request: Request, db: D1Database): Promise<Response
     const hold = admissionDetails(await loadAdmission(db, identity.hash));
     if (hold) return json({ existing: false, can_add: false, can_add_approved: false, admission_hold: hold });
   }
+  const substackVerified = !substack || verifiedSubstackPublicArticle(metadata);
+  const publicationNameVerified = substack && verifiedSubstackPublicArticle(metadata) &&
+    metadata?.publisher_attribution_source === 'public_article_metadata';
+  const lookupMetadata = publicMetadata(metadata) as Record<string, unknown> | null;
+  if (substack && !publicationNameVerified && lookupMetadata) lookupMetadata.publisher = null;
+  if (substack && !substackVerified) {
+    metadata = null;
+    metadataError = 'substack_public_article_unverified';
+  }
+  const resolvedSourceName = substack && (!identity.source || hostnamePublisherLabel(source.name) ||
+    genericSubstackPublisherName(source.name)) ? '' : source.name;
   return json({ existing: false, ...article,
-    source: { source_key: source.source_key, name: source.name, canonical_domain: source.canonical_domain,
+    source: { source_key: source.source_key,
+      name: substack && !publicationNameVerified ? '' : resolvedSourceName,
+      configured_name_hint: substack && !publicationNameVerified && resolvedSourceName ? resolvedSourceName : null,
+      canonical_domain: source.canonical_domain, is_substack_publication: substack,
+      publication_name_required: substack && !publicationNameVerified,
+      publication_name_verified: publicationNameVerified,
       known: identity.source !== null, will_create_disabled_definition: identity.source === null },
-    metadata: publicMetadata(metadata), metadata_error: metadataError, can_add: true, can_add_approved: true });
+    metadata: metadata ? lookupMetadata : null, metadata_error: metadataError,
+    can_add: substackVerified, can_add_approved: substackVerified });
 }
 
 async function createManualArticle(request: Request, db: D1Database): Promise<Response> {
@@ -1302,13 +1983,20 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
   const parsed = ManualArticleBody.safeParse(await readJson(request));
   if (!parsed.success) throw new HttpError(400, 'invalid_manual_article_body');
   const identity = await sourceForUrl(db, parsed.data.url);
-  const existing = await db.prepare('SELECT id FROM media_articles WHERE canonical_url_hash = ?')
-    .bind(identity.hash).first<{ id: number }>();
+  const existing = await articleByCanonicalOrAliasHash(db, identity.hash);
   if (existing) return articleDetail(db, existing.id);
-  await requirePublisherDomainAllowed(db, identity.canonicalUrl);
-  await requirePublisherDomainAllowed(db, parsed.data.url);
   const sourceKey = identity.source?.source_key ?? `manual-${(await canonicalUrlHash(identity.domain)).slice(0, 12)}`;
   const source = identity.source ?? conservativeManualSource(identity.domain, parsed.data.publisher, sourceKey);
+  const substack = isSubstackPublisherDomain(source);
+  const publisherName = parsed.data.publisher.trim();
+  if (substack && !verifiedSubstackUrl(identity.canonicalUrl, source)) {
+    throw new HttpError(409, 'substack_public_article_url_required');
+  }
+  if (substack && (hostnamePublisherLabel(publisherName) || genericSubstackPublisherName(publisherName))) {
+    throw new HttpError(400, 'substack_publication_name_required');
+  }
+  await requirePublisherDomainAllowed(db, identity.canonicalUrl);
+  await requirePublisherDomainAllowed(db, parsed.data.url);
   const submittedImage = parsed.data.preview_image_url;
   const sharedImage = submittedImage ? isSharedPlatformImageUrl(submittedImage) : false;
   const substackImage = submittedImage ? isSubstackDeliveryImageUrl(submittedImage) : false;
@@ -1318,7 +2006,7 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
   const selection = submittedImage && permitsImageMetadata(source.image_policy)
     ? inspectPreviewImageUrl(submittedImage, source) : null;
   let preview = selection?.url ?? null;
-  if (submittedImage && !preview && !(sharedImage && selection?.reason === 'preview_image_tenant_missing')) {
+  if (submittedImage && !preview && !(sharedImage && (selection?.reason === 'preview_image_tenant_missing' || selection?.reason === 'preview_image_tenant_conflict'))) {
     throw new HttpError(400, selection?.reason ?? 'invalid_preview_image_url');
   }
   const targets = [identity.canonicalUrl, parsed.data.url];
@@ -1338,26 +2026,40 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
   // The tenant path establishes publisher ownership and can contain other articles' images.
   const dedicatedTenant = preview !== null && isPublisherTenantImageCdnUrl(preview);
   const verifyPreview = sharedImage || dedicatedTenant || substackImage;
-  const requiresArticleHeadVerification = dedicatedTenant || substackImage;
-  if (requiresArticleHeadVerification && source.content_fetch_policy === 'discovery_metadata_only') {
-    throw new HttpError(409, 'article_head_not_permitted');
-  }
   let metadata: PublisherMetadata | null = null;
-  if (parsed.data.publisher_display_title || verifyPreview) {
+  if (substack || parsed.data.publisher_display_title || verifyPreview) {
     try {
       metadata = await fetchMetadata(db, null, { canonical_url: identity.canonicalUrl, original_url: parsed.data.url },
         source, { title: parsed.data.title, author: parsed.data.author ?? null,
-          published_at: parsed.data.published_at ?? null, image_url: verifyPreview ? null : preview },
+          published_at: parsed.data.published_at ?? null, image_url: verifyPreview ? null : preview,
+          verifyAccess: substack },
         url => targets.push(url));
     } catch (error) {
       if (verifyPreview ||
           error instanceof HttpError && error.message.startsWith('publisher_domain_blocked:')) throw error;
     }
   }
+  const deferral = recordAdmission(db, source, { canonical_url: identity.canonicalUrl,
+    canonical_url_hash: identity.hash, original_url: parsed.data.url, title: parsed.data.title,
+    published_at: normaliseManualPublishedAt(metadata?.published_at ?? parsed.data.published_at ?? null),
+    publisher: parsed.data.publisher, categories: [], publisher_resolved_urls: targets,
+    publisher_restriction: metadata?.publisher_restriction,
+  }, 'manual', 'url_add', Boolean(metadata), now);
+  if (deferral) await deferral.run();
+  const held = admissionDetails(await loadAdmission(db, identity.hash));
+  if (held) return json({ error: 'publisher_admission_held', admission_hold: held }, 409);
+  if (substack && !verifiedSubstackPublicArticle(metadata)) {
+    throw new HttpError(409, 'substack_public_article_unverified');
+  }
+  const publicNameMatches = metadata?.publisher_attribution_source === 'public_article_metadata' &&
+    cleanText(metadata.publisher, 200) === cleanText(publisherName, 200);
+  if (substack && !publicNameMatches && parsed.data.confirm_publication_name !== true) {
+    throw new HttpError(409, 'substack_publication_name_confirmation_required');
+  }
   if (verifyPreview) {
     const submitted = sharedImage && submittedImage
-      ? remotePreviewUrl(submittedImage, source, undefined, storedImagePlatformTenants({
-        ...source, og_image_url: metadata?.image_url, image_platform_provenance: metadata?.image_platform_provenance,
+      ? remotePreviewUrl(submittedImage, { ...source, canonical_url: identity.canonicalUrl }, undefined, storedImagePlatformTenants({
+        ...source, canonical_url: identity.canonicalUrl, og_image_url: metadata?.image_url, image_platform_provenance: metadata?.image_platform_provenance,
       })) : preview;
     if (!submitted || metadata?.image_url !== submitted) {
       throw new HttpError(409, metadata?.image_error ?? 'metadata_proposal_changed');
@@ -1380,46 +2082,38 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
       WHERE ${publisherAdmissionSql([identity.canonicalUrl, parsed.data.url])}`)
       .bind(sourceKey, parsed.data.publisher, identity.domain, now, now));
   }
-  const deferral = recordAdmission(db, source, { canonical_url: identity.canonicalUrl,
-    canonical_url_hash: identity.hash, original_url: parsed.data.url, title: parsed.data.title,
-    published_at: normaliseManualPublishedAt(metadata?.published_at ?? parsed.data.published_at ?? null),
-    publisher: parsed.data.publisher, categories: [], publisher_resolved_urls: targets,
-    publisher_restriction: metadata?.publisher_restriction,
-  }, 'manual', 'url_add', Boolean(metadata), now);
-  if (deferral) await deferral.run();
-  const held = admissionDetails(await loadAdmission(db, identity.hash));
-  if (held) return json({ error: 'publisher_admission_held', admission_hold: held }, 409);
   const approved = parsed.data.initial_status === 'approved';
-  const publisher = cleanText(parsed.data.publisher, 200);
+  const publisher = cleanText(publisherName, 200);
   const author = normaliseArticleAuthorForStorage(cleanText(parsed.data.author, 500),
     publisher ?? '');
   statements.push(db.prepare(`INSERT INTO media_articles
-    (source_key, canonical_url, canonical_url_hash, original_url, title, publisher, author,
+    (source_key, canonical_url, canonical_url_hash, original_url, title, publisher,
+     publisher_attribution_source, author,
      published_at, discovered_at, last_seen_at, status, review_level, approval_method,
      approval_author_rule_key, og_image_url, image_platform_provenance, image_policy, display_title, display_title_origin, approved_at, revision,
-     mutation_key, created_at, updated_at)
-    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?
+     mutation_key, created_at, updated_at, publisher_name_manual, identity_manual)
+    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?
     WHERE ${publisherAdmissionSql(targets)}
       AND EXISTS (SELECT 1 FROM media_sources s WHERE s.source_key = ? AND s.retired_at IS NULL
-        AND s.image_policy = ? AND s.canonical_domain = ?
-        ${requiresArticleHeadVerification
-          ? "AND s.content_fetch_policy IN ('article_head_allowed', 'article_body_allowed')" : ''})
+        AND s.image_policy = ? AND s.canonical_domain = ?)
       AND ${admissionOpenSql('?')}`)
     .bind(sourceKey, identity.canonicalUrl, identity.hash, parsed.data.url,
-      cleanText(parsed.data.title, 1000), publisher, author,
+      cleanText(parsed.data.title, 1000), publisher,
+      substack ? publicNameMatches ? 'public_article_metadata' : 'operator_confirmed' : 'unknown', author,
       normaliseManualPublishedAt(parsed.data.published_at ?? null), now, now,
       parsed.data.initial_status, source.review_level, approved ? 'manual' : null,
       preview, imageProvenance, source.image_policy, compact, compact ? 'publisher' : null,
-      approved ? now : null, eventKey, now, now, sourceKey, source.image_policy, source.canonical_domain, identity.hash));
+      approved ? now : null, eventKey, now, now, Number(substack && !publicNameMatches),
+      Number(substack), sourceKey, source.image_policy, source.canonical_domain, identity.hash));
   if (metadataWorkSourceEligible({ ...source, enabled: source.enabled === 1 }, source.image_policy)) {
     statements.push(seedArticleMetadataWork(db, [{ hash: identity.hash, status: 'pending',
       mutationKey: eventKey }], now));
   }
   try { await db.batch(statements); }
   catch (error) {
-    const duplicate = await db.prepare('SELECT id FROM media_articles WHERE canonical_url_hash = ?')
-      .bind(identity.hash).first<{ id: number }>();
+    const duplicate = await articleByCanonicalOrAliasHash(db, identity.hash);
     if (duplicate) return articleDetail(db, duplicate.id);
+    console.error(JSON.stringify({ event: 'manual_article_create_persistence_failed', ...safeD1Failure(error) }));
     throw error;
   }
   const created = await db.prepare('SELECT id FROM media_articles WHERE canonical_url_hash = ?')
@@ -1440,6 +2134,7 @@ type MetadataArticle = SourceRow & {
   id: number; canonical_url: string; canonical_url_hash: string; original_url: string;
   title: string; publisher: string; author: string | null; display_title: string | null;
   article_image_policy: SourceRow['image_policy']; og_image_url: string | null;
+  publisher_name_manual: number;
   topics_json: string;
   published_at: string | null; status: string; revision: number;
   protected_title: number; protected_author: number; protected_date: number; protected_image: number;
@@ -1447,7 +2142,7 @@ type MetadataArticle = SourceRow & {
 
 async function articleForMetadata(db: D1Database, id: number): Promise<MetadataArticle> {
   const row = await db.prepare(`SELECT a.id, a.canonical_url, a.canonical_url_hash, a.original_url,
-      a.title, a.publisher, a.author, a.display_title, a.og_image_url, a.image_platform_provenance, a.published_at, a.topics_json,
+      a.title, a.publisher, a.publisher_name_manual, a.author, a.display_title, a.og_image_url, a.image_platform_provenance, a.published_at, a.topics_json,
       a.status, a.revision, a.image_policy AS article_image_policy,
       ${metadataEditProtectedSql('a.id', 'original-title')} AS protected_title,
       ${metadataEditProtectedSql('a.id', 'author')} AS protected_author,
@@ -1547,7 +2242,8 @@ async function metadataProposals(db: D1Database, row: MetadataArticle, targets: 
     exact_headline: row.protected_title || exactHeadline === currentHeadline ||
       verifiedHeadline && verifiedHeadline !== exactHeadline ? null : proposal(row.title, exactHeadline),
     verified_headline: verifiedCorrection,
-    publication: !row.publisher.trim() || hostnamePublisherLabel(row.publisher)
+    publication: row.publisher_name_manual !== 1 && (!row.publisher.trim() || hostnamePublisherLabel(row.publisher) ||
+      isSubstackPublisherDomain(row) && genericSubstackPublisherName(row.publisher))
       ? proposal(row.publisher, metadata.publisher) : null,
     author: row.protected_author || row.author !== null ? null
       : proposal(null as string | null, metadata.author),
@@ -1592,9 +2288,9 @@ async function operatorImageIdentityMetadata(db: D1Database, row: MetadataArticl
   let inspected = inspectPreviewImageUrl(raw, row, undefined, tenants);
   let evidence: PublisherMetadata | undefined;
   const sharedCandidate = isSharedPlatformImageUrl(raw);
-  if (sharedCandidate && (!remotePreview || !inspected.url && inspected.reason === 'preview_image_tenant_missing')) {
-    if (row.content_fetch_policy === 'discovery_metadata_only') {
-      throw new HttpError(409, 'preview_image_tenant_missing');
+  if (sharedCandidate && (!remotePreview || !inspected.url && (inspected.reason === 'preview_image_tenant_missing' || inspected.reason === 'preview_image_tenant_conflict'))) {
+    if (!permitsPublisherHtml(row)) {
+      throw new HttpError(409, 'article_head_not_permitted');
     }
     const existing = { title: row.title, author: row.author, published_at: row.published_at,
       image_url: null, display_title: row.display_title, needImage: true };
@@ -1602,10 +2298,10 @@ async function operatorImageIdentityMetadata(db: D1Database, row: MetadataArticl
     tenants = storedImagePlatformTenants({ ...row, og_image_url: evidence.image_url,
       image_platform_provenance: evidence.image_platform_provenance });
     inspected = inspectPreviewImageUrl(raw, row, undefined, tenants);
-    if (!inspected.url) throw new HttpError(409, inspected.reason ?? 'metadata_proposal_changed');
+    if (!inspected.url) throw new HttpError(409, evidence.image_error ?? inspected.reason ?? 'metadata_proposal_changed');
   }
   if (!inspected.url) throw new HttpError(400, inspected.reason ?? 'invalid_preview_image_url');
-  const selectedTenants = inspected.platform && inspected.tenantId
+  const selectedTenants = inspected.platform && inspected.tenantId && !tenants?.exactArticleImage
     ? { ...tenants, [inspected.platform]: inspected.tenantId } : tenants;
   const url = remotePreviewUrl(raw, row, undefined, selectedTenants);
   if (!url) throw new HttpError(400, inspected.reason ?? 'invalid_preview_image_url');
@@ -1650,7 +2346,7 @@ async function operatorImagePreviewFailure(db: D1Database, row: MetadataArticle,
   const blockedHost = error instanceof Error && error.message.startsWith('publisher_domain_blocked:')
     ? safeDiagnosticHostname(error.message.slice('publisher_domain_blocked:'.length)) : null;
   const rejectedCandidateHost = typeof code === 'string' &&
-    /^(?:invalid_preview_image_host|preview_image_tenant_missing|preview_image_tenant_conflict|invalid_preview_image_path|invalid_preview_image_url)$/.test(code)
+    /^(?:invalid_preview_image_host|preview_image_tenant_missing|preview_image_tenant_conflict|preview_image_exact_asset_head_incomplete|invalid_preview_image_path|invalid_preview_image_url)$/.test(code)
     ? safeDiagnosticHostname(requestHost) : null;
   const diagnostic = classifyImageDiagnostic({ code,
     requestHost: remoteError?.requestHost ?? requestHost,
@@ -1753,7 +2449,7 @@ async function applyManualPublisherImageState(db: D1Database, id: number, row: M
     db.prepare(`UPDATE media_articles SET og_image_url = NULL, image_platform_provenance = NULL,
       preview_metadata_checked_at = NULL, revision = revision + 1, mutation_key = ?, updated_at = ?
       WHERE id = ? AND revision = ? AND source_key = ? AND image_policy = ?
-        AND og_image_url IS ? AND ${admissionOpenSql('canonical_url_hash')}
+        AND og_image_url IS ? AND ${admissionOpenSql('media_articles.canonical_url_hash')}
         AND EXISTS (SELECT 1 FROM media_sources s WHERE s.source_key = media_articles.source_key
           AND s.retired_at IS NULL AND s.image_policy = 'remote_preview' AND s.name = ?
           AND s.canonical_domain = ? AND s.updated_at = ?)
@@ -1915,6 +2611,9 @@ async function applyMetadata(request: Request, db: D1Database, id: number): Prom
   if (row.og_image_url !== body.expected_current_image_url) {
     throw new HttpError(409, 'metadata_current_image_changed');
   }
+  if (body.publication && row.publisher_name_manual === 1) {
+    throw new HttpError(409, 'publication_name_manually_protected');
+  }
 
   const activeHold = await articleAdmission(db, id);
   if (activeHold && (row.status === 'pending' || body.operator_image_identity ||
@@ -1982,14 +2681,17 @@ async function applyMetadata(request: Request, db: D1Database, id: number): Prom
       image: row.og_image_url, published_at: row.published_at, display_title: row.display_title },
     after });
   const [changed] = await db.batch([
-    db.prepare(`UPDATE media_articles SET title = ?, publisher = ?, author = ?, og_image_url = ?,
+    db.prepare(`UPDATE media_articles SET title = ?, publisher = ?,
+      publisher_name_manual = CASE WHEN ? THEN 1 ELSE publisher_name_manual END,
+      publisher_attribution_source = CASE WHEN ? THEN 'operator_confirmed' ELSE publisher_attribution_source END,
+      author = ?, og_image_url = ?,
       image_platform_provenance = ?,
       preview_metadata_checked_at = CASE WHEN ? THEN ? ELSE preview_metadata_checked_at END,
       display_title = ?, display_title_origin = CASE WHEN ? IS NOT NULL THEN 'publisher' ELSE display_title_origin END,
       published_at = ?, revision = revision + 1, mutation_key = ?, updated_at = ?
       WHERE id = ? AND revision = ? AND source_key = ? AND image_policy = ?
         AND title IS ? AND publisher IS ? AND author IS ? AND og_image_url IS ?
-        AND display_title IS ? AND published_at IS ?
+        AND display_title IS ? AND published_at IS ? AND publisher_name_manual = ?
         AND EXISTS (SELECT 1 FROM media_sources s WHERE s.source_key = media_articles.source_key
           AND s.retired_at IS NULL AND s.image_policy = ? AND s.name = ? AND s.canonical_domain = ?
           AND s.updated_at = ?)
@@ -1997,13 +2699,13 @@ async function applyMetadata(request: Request, db: D1Database, id: number): Prom
         AND ${body.operator_image_identity ? admissionOpenSql('media_articles.canonical_url_hash')
           : `(status != 'pending' OR ${admissionOpenSql('media_articles.canonical_url_hash')})`}
         AND ${publisherAdmissionSql(targets)}`)
-      .bind(title, publisher, author, after.image,
+      .bind(title, publisher, Number(Boolean(body.publication)), Number(Boolean(body.publication)), author, after.image,
         changeImage ? metadata.image_platform_provenance ?? null : row.image_platform_provenance,
         Number(changeImage && !body.operator_image_identity), metadata.checked_at,
         after.display_title, display, after.published_at, eventKey, now, id, row.revision,
         row.source_key, row.article_image_policy, row.title, row.publisher, row.author,
-        row.og_image_url, row.display_title, row.published_at, row.image_policy, row.name,
-        row.canonical_domain, row.updated_at, eventKey),
+        row.og_image_url, row.display_title, row.published_at, row.publisher_name_manual,
+        row.image_policy, row.name, row.canonical_domain, row.updated_at, eventKey),
     db.prepare(`INSERT INTO media_article_events (article_id, event_key, event_type, actor_type,
       from_status, to_status, revision, created_at, metadata_json)
       SELECT id, ?, 'edited', 'admin', status, status, revision, ?, ? FROM media_articles
@@ -2243,13 +2945,13 @@ async function removeLocalImage(request: Request, env: MediaAdminEnv, id: number
 }
 
 async function adminImage(env: MediaAdminEnv, id: number): Promise<Response> {
-  const row = await env.MEDIA_DB.prepare(`SELECT a.source_key, a.og_image_url, a.image_platform_provenance,
+  const row = await env.MEDIA_DB.prepare(`SELECT a.source_key, a.canonical_url, a.og_image_url, a.image_platform_provenance,
       a.image_policy AS article_image_policy, s.image_policy AS source_image_policy,
       s.canonical_domain, li.object_key, li.source_image_url, li.content_type,
       li.byte_size FROM media_articles a JOIN media_sources s
       ON s.source_key = a.source_key LEFT JOIN media_article_local_images li
       ON li.article_id = a.id WHERE a.id = ?`).bind(id).first<{
-        source_key: string; og_image_url: string | null; article_image_policy: string; image_platform_provenance: string | null;
+        source_key: string; canonical_url: string; og_image_url: string | null; article_image_policy: string; image_platform_provenance: string | null;
         source_image_policy: string; canonical_domain: string; object_key: string | null;
         source_image_url: string | null; content_type: string | null; byte_size: number | null;
       }>();
@@ -2543,12 +3245,13 @@ export async function handleEditorialDashboard(request: Request, env: MediaAdmin
   if (recheck) {
     if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
     const hash = recheck[1]!;
-    const result = await recheckPublisherAdmission(env.MEDIA_DB, hash, { operator: true });
     const row = await loadAdmission(env.MEDIA_DB, hash);
     if (!row) throw new HttpError(404, 'publisher_admission_not_found');
-    return json({ admission_hold: admissionDetails(row), released: Boolean(row.released_at),
+    const result = await recheckPublisherAdmission(env.MEDIA_DB, row.canonical_url_hash, { operator: true });
+    const updated = await loadAdmission(env.MEDIA_DB, row.canonical_url_hash) ?? row;
+    return json({ admission_hold: admissionDetails(updated), released: Boolean(updated.released_at),
       recheck: result,
-      article_id: row.held_article_id });
+      article_id: updated.held_article_id });
   }
   if (url.pathname === '/admin/articles/lookup') {
     if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
@@ -2613,6 +3316,23 @@ export async function handleEditorialDashboard(request: Request, env: MediaAdmin
   if (articleAuthorMatch) {
     if (request.method !== 'PUT') return json({ error: 'method_not_allowed' }, 405);
     return setArticleAuthor(request, env.MEDIA_DB, Number(articleAuthorMatch[1]));
+  }
+  const articlePublicationNameMatch = /^\/admin\/articles\/([1-9]\d*)\/publication-name$/.exec(url.pathname);
+  if (articlePublicationNameMatch) {
+    if (request.method !== 'PUT') return json({ error: 'method_not_allowed' }, 405);
+    return setArticlePublicationName(request, env.MEDIA_DB, Number(articlePublicationNameMatch[1]));
+  }
+  const identityPreviewMatch = /^\/admin\/articles\/([1-9]\d*)\/identity-correction\/preview$/.exec(url.pathname);
+  if (identityPreviewMatch) {
+    if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
+    return previewArticleIdentityCorrection(request, env.MEDIA_DB, Number(identityPreviewMatch[1]));
+  }
+  const identityApplyMatch = /^\/admin\/articles\/([1-9]\d*)\/identity-correction\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/apply$/i
+    .exec(url.pathname);
+  if (identityApplyMatch) {
+    if (request.method !== 'PUT') return json({ error: 'method_not_allowed' }, 405);
+    return applyArticleIdentityCorrection(request, env.MEDIA_DB, Number(identityApplyMatch[1]),
+      identityApplyMatch[2]!);
   }
   const articlePublishedAtMatch = /^\/admin\/articles\/([1-9]\d*)\/published-at$/.exec(url.pathname);
   if (articlePublishedAtMatch) {

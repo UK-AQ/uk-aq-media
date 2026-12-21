@@ -1,5 +1,5 @@
 import { protectedHeadline, type PublisherRestriction } from './admission-evidence';
-import { HttpError, isAolPublisherDomain, loadSource, normaliseArticleAuthorForStorage, permitsImageMetadata,
+import { HttpError, isAolPublisherDomain, isSubstackPublisherDomain, loadSource, normaliseArticleAuthorForStorage, permitsImageMetadata,
   requirePublisherDomainAllowed, type DiscoveredArticle, type Source } from '@uk-aq-media/core';
 import { fetchArticleHeadMetadata, normaliseMetadataText, normalisePublisherHeadline, publisherPublicationDate,
   type MetadataIdentityDiagnostic } from './article-head-metadata';
@@ -23,12 +23,16 @@ export function hostnamePublisherLabel(label: string): boolean {
 export function verifiedPublisherName(source: Publisher, nativeName?: string | null): string | null {
   const configured = normaliseMetadataText(source.name).slice(0, 200);
   const dynamic = /^(?:discovered-publisher-|manual-)/.test(source.source_key);
-  if (configured && !dynamic) return configured;
+  const substack = isSubstackPublisherDomain(source);
+  const usableSubstackName = (value: string) => !substack ||
+    (!/^(?:substack|substack\.com)$/i.test(value.trim()) &&
+      value.toLowerCase() !== source.canonical_domain.toLowerCase() && !hostnamePublisherLabel(value));
+  if (configured && !dynamic && usableSubstackName(configured)) return configured;
   const known = verifiedPublisherNamesByDomain.get(source.canonical_domain.toLowerCase());
-  if (known) return known;
-  if (configured && !hostnamePublisherLabel(configured)) return configured;
+  if (known && usableSubstackName(known)) return known;
+  if (configured && !hostnamePublisherLabel(configured) && usableSubstackName(configured)) return configured;
   const native = nativeName && normaliseMetadataText(nativeName).slice(0, 200);
-  return native && !hostnamePublisherLabel(native) ? native : null;
+  return native && !hostnamePublisherLabel(native) && usableSubstackName(native) ? native : null;
 }
 
 export { normalisePublisherHeadline };
@@ -60,12 +64,27 @@ export async function resolvePublisherHeadMetadata(article: string | PublisherAr
     enabled: true, needAuthor: existing?.needAuthor ?? !existing?.author,
     needDate: existing?.needDate ?? !existing?.published_at,
     needImage: existing?.needImage ?? !existing?.image_url, needHeadline: !existing || Boolean(existing.fresh),
-    expectedTitle: existing?.title, verifyAccess: existing?.verifyAccess, allowLocalCopyMetadata: true,
+    expectedTitle: existing?.title,
+    verifyAccess: existing?.verifyAccess ?? isSubstackPublisherDomain(source), allowLocalCopyMetadata: true,
     revalidate: existing?.revalidate,
   });
-  const publisher = verifiedPublisherName(source, metadata.publisher);
+  const exactSubstackMetadata = !isSubstackPublisherDomain(source) ||
+    metadata.publicArticle === true && (!metadata.identityDiagnostic ||
+      metadata.identityDiagnostic === 'metadata_identity_slash_verified');
+  const nativePublisher = exactSubstackMetadata ? metadata.publisher : null;
+  const substack = isSubstackPublisherDomain(source);
+  const pagePublisher = substack ? verifiedPublisherName({ ...source, name: '' }, nativePublisher) : null;
+  const configuredPublisher = substack ? verifiedPublisherName(source) : null;
+  const candidatePublisher = substack ? pagePublisher ?? configuredPublisher
+    : verifiedPublisherName(source, nativePublisher);
+  const articleAuthor = metadata.author ?? existing?.author ?? null;
+  const attributedPublisher = isSubstackPublisherDomain(source) && candidatePublisher && articleAuthor &&
+    normaliseMetadataText(candidatePublisher).toLocaleLowerCase('en-GB') ===
+      normaliseMetadataText(articleAuthor).toLocaleLowerCase('en-GB') ? null : candidatePublisher;
+  const publisher = substack && attributedPublisher === configuredPublisher && !pagePublisher
+    ? configuredPublisher : attributedPublisher;
   const headlinePublisher = /^(?:discovered-publisher-|manual-)/.test(source.source_key)
-    ? verifiedPublisherName({ ...source, name: '' }, metadata.publisher) : publisher;
+    ? verifiedPublisherName({ ...source, name: '' }, nativePublisher) : publisher;
   const explicitHeadline = metadata.explicitHeadline;
   const acquired = existing?.title || explicitHeadline || metadata.ogTitle ||
     metadata.twitterTitle || metadata.htmlTitle;
@@ -79,7 +98,11 @@ export async function resolvePublisherHeadMetadata(article: string | PublisherAr
   const technicalByline = source.source_key === 'healthy-air-coalition' &&
     author?.toLowerCase() === 'hacadmin';
   return {
-    publisher, title: headline, explicit_headline: explicitHeadline,
+    publisher, publisher_attribution_source: substack
+      ? pagePublisher && attributedPublisher === pagePublisher ? 'public_article_metadata' as const
+        : attributedPublisher ? 'configured_source' as const : null
+      : undefined,
+    title: headline, explicit_headline: explicitHeadline,
     verified_headline: metadata.verifiedHeadline, verified_headline_publisher: headlinePublisher,
     provider_headlines: [metadata.ogTitle, metadata.twitterTitle, metadata.htmlTitle]
       .filter((value): value is string => Boolean(value)),
@@ -114,6 +137,7 @@ export function publisherMetadataFailure(error: unknown): 'disallowed' | 'unavai
 
 export type PublisherMetadata = {
   publisher: string | null;
+  publisher_attribution_source?: 'public_article_metadata' | 'configured_source' | null;
   title: string | null;
   compact_title: string | null;
   author: string | null;

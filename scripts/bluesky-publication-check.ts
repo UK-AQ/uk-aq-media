@@ -954,6 +954,8 @@ async function checkThumbnailWaitingCorrection(): Promise<void> {
   sqlite.exec(readFileSync('migrations/0074_bluesky_claim_recovery.sql', 'utf8'));
   sqlite.exec(readFileSync('migrations/0069_publisher_metadata_work.sql', 'utf8'));
   sqlite.exec(readFileSync('migrations/0076_shared_publisher_image_metadata.sql', 'utf8'));
+  sqlite.exec(readFileSync('migrations/0062_article_relevance_evidence.sql', 'utf8'));
+  sqlite.exec(readFileSync('migrations/0078_substack_article_identity.sql', 'utf8'));
 
   insertStatusFixture(sqlite, 603, 'approved', false, 'trusted_source_auto');
   insertStatusFixture(sqlite, 604, 'approved', true, 'trusted_source_auto');

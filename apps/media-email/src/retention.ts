@@ -25,11 +25,12 @@ async function retentionRpc<T>(env:Env,action:string,data:Record<string,unknown>
 
 export async function queueRetention(env:Env):Promise<void> {
   const at=now();
-  // Queue failures are retried by the existing five-minute scheduler. No separate cron/credential.
+  // Admit routine retention approximately hourly via the existing five-minute scheduler.
+  // Allow one minute of scheduling jitter; backlog continuations bypass this gate.
   const claim=await env.MEDIA_DB.prepare(`UPDATE media_news_retention_status SET requested_at=?
     WHERE singleton=1 AND (requested_at IS NULL OR requested_at<?)
     AND (lease_until IS NULL OR lease_until<?)`)
-    .bind(at,new Date(Date.now()-240000).toISOString(),at).run();
+    .bind(at,new Date(Date.now()-3540000).toISOString(),at).run();
   if(claim.meta.changes) await env.MEDIA_EMAIL_QUEUE.send({id:'news-retention'});
 }
 

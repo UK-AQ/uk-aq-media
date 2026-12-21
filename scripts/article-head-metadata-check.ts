@@ -24,6 +24,8 @@ const metadata = extractArticleHeadMetadata(`<head>
 assert.deepEqual(metadata, {
   ogImage: 'https://publisher.example/og.jpg',
   twitterImage: 'https://publisher.example/twitter.jpg',
+  imageHeadComplete: true,
+  imageMetadataAmbiguous: true,
   ogTitle: 'Short & useful — title',
   twitterTitle: 'Fallback title',
   htmlTitle: null,

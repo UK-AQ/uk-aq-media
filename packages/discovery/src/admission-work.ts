@@ -1,7 +1,8 @@
 import {
   canonicalizeUrl, domainBoundarySql, indexSyndicationHashes, loadAuthorRules, loadSource, permitsImageMetadata,
   publisherAdmissionSql,
-  publisherHttpsUrl, reconcileHomepageLatestSix, requirePublisherDomainAllowed, SourceSchema,
+  isPublicSubstackArticleUrl, isSubstackInboxUrl, isSubstackPublisherDomain, publisherHttpsUrl, reconcileHomepageLatestSix,
+  requirePublisherDomainAllowed, SourceSchema,
   type AuthorRule, type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import { ADMISSION_TABLE as table, loadArticleAcquisition, type AdmissionRow } from './admission-state';
@@ -44,6 +45,7 @@ type HeldArticle = {
   author: string | null; published_at: string | null; og_image_url: string | null;
   display_title: string | null; display_title_origin: string | null;
   protected_title: number; protected_author: number; protected_date: number; protected_image: number; image_policy: string;
+  identity_manual: number;
 };
 
 async function reconcileRelease(db: D1Database, hash: string, token: string): Promise<void> {
@@ -112,9 +114,12 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
   const started = Date.now();
   const now = iso(started);
   const token = crypto.randomUUID();
-  const signature = options.listing ? JSON.stringify([options.listing.title, options.listing.published_at,
-    options.listing.publisher_restriction ?? 0]) : null;
-  const row = await db.prepare(`UPDATE ${table}
+  const observation = options.listing &&
+    !isSubstackInboxUrl(options.listing.canonical_url, 'substack.com') &&
+    !isSubstackInboxUrl(options.listing.original_url, 'substack.com') ? options.listing : undefined;
+  const signature = observation ? JSON.stringify([observation.title, observation.published_at,
+    observation.publisher_restriction ?? 0]) : null;
+  let row = await db.prepare(`UPDATE ${table}
     SET lease_token = ?, lease_until = ?, dispatch_until = NULL,
       listing_signature = coalesce(?, listing_signature)
     WHERE canonical_url_hash = ? AND (lease_until IS NULL OR lease_until <= ?)
@@ -153,12 +158,12 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
     const anchor = evidence?.futureAt && evidence.futureAt !== row!.future_at
       ? evidence.futureAt : row!.retry_anchor_at ?? now;
     const reset = Boolean(evidence?.futureAt && evidence.futureAt !== row!.future_at);
-    const attempts = reset ? 0 : atBoundary && !options.operator && !options.listing ? row!.attempts + 1 : row!.attempts;
+    const attempts = reset ? 0 : atBoundary && !options.operator && !observation ? row!.attempts + 1 : row!.attempts;
     const retry = RETRY_HOURS[attempts - 1];
     const nextRetry = retry === undefined ? null : iso(started + retry * HOUR);
     const withinHorizon = nextRetry !== null && Date.parse(nextRetry) <= Date.parse(anchor) + HORIZON_MS;
     const next = future && future > now ? future :
-      options.operator || options.listing ? row!.next_at : withinHorizon ? nextRetry : null;
+      options.operator || observation ? row!.next_at : withinHorizon ? nextRetry : null;
     const state = next === null && outcome !== 'approved_anomaly' ? 'exhausted' : outcome;
     const saved = await db.prepare(`UPDATE ${table} SET published_at = coalesce(?, published_at), future_at = ?,
       restriction = max(restriction, ?), attempts = ?, retry_anchor_at = ?, next_at = ?,
@@ -175,7 +180,7 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
   const allowed = async (targets: string[]) => db.prepare(`SELECT ${publisherAdmissionSql(targets)} AS allowed`)
     .first<number>('allowed');
   try {
-    if (!options.operator && !options.listing && row.retry_anchor_at &&
+    if (!options.operator && !observation && row.retry_anchor_at &&
         started > Date.parse(row.retry_anchor_at) + HORIZON_MS) {
       await db.prepare(`UPDATE ${table} SET outcome = 'exhausted', next_at = NULL,
         lease_token = NULL, lease_until = NULL WHERE canonical_url_hash = ? AND lease_token = ?`)
@@ -184,11 +189,24 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
     }
     const existing = await db.prepare(`SELECT a.id, a.revision, a.status, a.source_key, a.title, a.author,
       a.published_at, a.og_image_url, a.image_policy, a.display_title, a.display_title_origin,
+      a.identity_manual,
       ${metadataEditProtectedSql('a.id', 'original-title')} AS protected_title,
       ${metadataEditProtectedSql('a.id', 'author')} AS protected_author,
       ${metadataEditProtectedSql('a.id', 'published-at')} AS protected_date,
       ${metadataEditProtectedSql('a.id', 'image')} AS protected_image
-      FROM media_articles a WHERE a.canonical_url_hash = ?`).bind(hash).first<HeldArticle>();
+      FROM media_articles a WHERE a.canonical_url_hash = ? OR EXISTS (
+        SELECT 1 FROM media_article_identity_aliases alias
+        WHERE alias.canonical_url_hash = ? AND alias.article_id = a.id) LIMIT 1`)
+      .bind(hash, hash).first<HeldArticle>();
+    if (existing) {
+      row = { ...row, source_key: existing.source_key,
+        headline: existing.title, held_article_id: existing.id };
+      const owner = await db.prepare(`SELECT canonical_url, original_url, source_key, publisher
+        FROM media_articles WHERE id = ?`).bind(existing.id)
+        .first<{ canonical_url: string; original_url: string; source_key: string; publisher: string }>();
+      if (owner) row = { ...row, canonical_url: owner.canonical_url, original_url: owner.original_url,
+        source_key: owner.source_key, publisher: owner.publisher ?? row.publisher };
+    }
     if (existing?.status === 'approved') return await defer('approved_anomaly');
     const observedDiscovery = options.provenance && (!existing || existing.source_key === options.provenance.source_key)
       ? options.provenance : row;
@@ -204,7 +222,13 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
       if (temporary && !await db.prepare('SELECT 1 FROM media_sources WHERE source_key = ?')
         .bind(sourceKey).first()) source = temporary;
     }
-    const targets = [row.canonical_url, row.original_url, ...(options.listing?.publisher_resolved_urls ?? [])];
+    if (!source) return await defer('source_ineligible');
+    const listingUrl = observation?.canonical_url ?? observation?.original_url;
+    const listingIsSafe = Boolean(observation && listingUrl &&
+      publisherHttpsUrl(listingUrl, source) && canonicalizeUrl(listingUrl, source) === row.canonical_url &&
+      (!isSubstackPublisherDomain(source) || isPublicSubstackArticleUrl(listingUrl, source)));
+    const listing = listingIsSafe ? observation : undefined;
+    const targets = [row.canonical_url, row.original_url, ...(listing?.publisher_resolved_urls ?? [])];
     const manual = existing ? acquisition?.provider_key === 'manual' : discovery.provider_key === 'manual';
     const gdelt = discovery.provider_key === 'gdelt';
     const gdeltScope = `coalesce((SELECT scope.publisher_scope FROM media_publisher_domain_scope scope
@@ -213,7 +237,7 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
       CASE WHEN c.publisher_domain LIKE '%.uk' THEN 'uk' ELSE 'unknown' END) = 'uk'`;
     const gdeltEligible = `EXISTS (SELECT 1 FROM media_gdelt_candidates c
       WHERE c.canonical_url_hash = ? AND ${gdeltScope})`;
-    if (!source || !source.enabled && !(source.source_key.startsWith('discovered-publisher-') ||
+    if (!source.enabled && !(source.source_key.startsWith('discovered-publisher-') ||
         manual) ||
         !publisherHttpsUrl(row.original_url, source) ||
         canonicalizeUrl(row.original_url, source) !== row.canonical_url || !await allowed(targets)) {
@@ -226,19 +250,19 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
         gdelt && !await db.prepare(`SELECT ${gdeltEligible} AS eligible`).bind(hash).first<number>('eligible')) {
       return await defer('source_ineligible');
     }
-    if (!atBoundary && !options.operator && !options.listing?.published_at) {
+    if (!atBoundary && !options.operator && !listing?.published_at) {
       return await defer('future_publication');
     }
-    const listingEvidence = options.listing && publisherAdmissionEvidence(options.listing, true, now);
+    const listingEvidence = listing && publisherAdmissionEvidence(listing, true, now);
     if (listingEvidence?.deferred) return await defer('still_deferred', observedDeferral(listingEvidence), listingEvidence);
     // A listing correction can move the boundary without an early article fetch.
-    const beforeBoundaryListing = !atBoundary && !options.operator && options.listing
-      ? publisherRssMetadata(row.canonical_url, source.name, [options.listing], now) : null;
+    const beforeBoundaryListing = !atBoundary && !options.operator && listing
+      ? publisherRssMetadata(row.canonical_url, source.name, [listing], now) : null;
     let metadata: PublisherMetadata;
     try {
       metadata = beforeBoundaryListing ? { ...beforeBoundaryListing, first_party_listing: true }
         : await checkPublisher(db, { ...row, ...discovery }, source, existing?.id ?? null,
-          existing?.image_policy ?? source.image_policy, options.listing, targets);
+          existing?.image_policy ?? source.image_policy, listing, targets);
     } catch (error) {
       const code = error instanceof ScanError ? error.code : error instanceof Error ? error.message : '';
       const result = code === 'article_head_not_permitted' || code === 'admission_listing_route_unavailable' ||
@@ -269,7 +293,7 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
     }
     const article: DiscoveredArticle = { canonical_url: row.canonical_url, original_url: row.original_url,
       canonical_url_hash: hash, publisher: source.name, title: verifiedHeadline, author: metadata.author,
-      published_at: evidence.date ?? row.published_at, categories: options.listing?.categories ??
+      published_at: evidence.date ?? row.published_at, categories: listing?.categories ??
         JSON.parse(row.categories_json) as string[], title_context: null, preview_url: metadata.image_url,
       image_platform_provenance: metadata.image_platform_provenance,
       display_title: null, display_title_origin: null, preview_metadata_checked_at: metadata.checked_at,

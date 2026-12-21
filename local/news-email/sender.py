@@ -276,7 +276,7 @@ class RetentionServer(HTTPServer):
     def service_actions(self):
         if time.monotonic() < self.next_retention:
             return
-        self.next_retention = time.monotonic() + 300
+        self.next_retention = time.monotonic() + 3600
         db = self.receipts
         checked = utc_now()
         counts = {'eligible': 0, 'deleted': 0, 'held': 0}

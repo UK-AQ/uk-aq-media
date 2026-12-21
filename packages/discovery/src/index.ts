@@ -2,6 +2,7 @@ import {
   z, deleteArticleBodyTerms, feedBodySearchTerms, loadAuthorRules, loadSource, permitsAi,
   replaceArticleBodyTerms, blockedPublisherHosts, findPublisherDomainBlock,
   publisherHostname, publisherDomains, publisherAdmissionSql, requirePublisherDomainAllowed, HttpError, permitsImageMetadata,
+  isPublicSubstackArticleUrl, isSubstackPublisherDomain,
   prospectiveSyndicationStatements, indexSyndicationHashes, reconcileHomepageLatestSix, type AuthorRule, type Source, type DiscoveredArticle,
 } from '@uk-aq-media/core';
 import {
@@ -61,7 +62,7 @@ export { recheckPublisherAdmission, schedulePublisherAdmission } from './admissi
 import { recordReviewExcerpts } from './review-evidence';
 export { scheduleReviewEvidence, processReviewEvidence } from './review-evidence';
 export {
-  normalisePublisherHeadline, publisherRssMetadata, resolvePublisherMetadata,
+  normalisePublisherHeadline, permitsPublisherHtml, publisherRssMetadata, resolvePublisherMetadata,
   hostnamePublisherLabel, verifiedPublisherName, type PublisherMetadata,
 } from './publisher-metadata';
 export {
@@ -93,6 +94,7 @@ export {
   acquirePublisherRetryGate, releasePublisherRetryGate, readPublisherRetryCooldowns,
   withPublisherRetryGate,
 } from './publisher-retry-gate';
+import { classifyImageDiagnostic } from './image-diagnostics';
 export { boundedImageDiagnosticJson, classifyImageDiagnostic, safeDiagnosticHostname } from './image-diagnostics';
 export { isDeterministicPublisherRssFailure, isPublisherRssWork, isTransientPublisherRssFailure,
   publisherRssCooldowns, publisherRssDeliveryGate } from './publisher-rss-retry';
@@ -207,11 +209,13 @@ export function evaluateGuardianArticle(rules: AuthorRule[], routeKey: GuardianR
 
 type ExistingMetadataState = {
   id: number; title: string; source_key: string;
+  observed_hash: string;
   canonical_url_hash: string;
   og_image_url: string | null;
   author: string | null;
   published_at: string | null;
   image_policy: string;
+  publisher_attribution_source: string;
   preview_metadata_checked_at: string | null;
 };
 
@@ -408,6 +412,11 @@ async function resolveDiscoveryMetadata(db: D1Database, source: Source, articles
     // lookup can confirm whether a trailing publication name is site branding.
     article.title = acquiredTitle;
     if (publisher) article.publisher = publisher;
+    const substackPublicArticle = isSubstackPublisherDomain(source) &&
+      isPublicSubstackArticleUrl(article.canonical_url, source);
+    if (substackPublicArticle && (!stored || stored.publisher_attribution_source === 'unknown')) {
+      article.publisher_attribution_source = 'unknown';
+    }
     const recheck = ['communities-against-woodsmoke', FAMILIES_FOR_CLEAN_AIR_SOURCE_KEY].includes(source.source_key) &&
       stored?.preview_metadata_checked_at === PREVIEW_RECHECK_SENTINEL;
     if (!permitsPublisherHtml(source) || stored && !permitsImageMetadata(source.image_policy, stored.image_policy)) continue;
@@ -421,11 +430,13 @@ async function resolveDiscoveryMetadata(db: D1Database, source: Source, articles
     const author = article.author ?? stored?.author ?? null;
     const date = article.published_at ?? stored?.published_at ?? null;
     const titleNeedsVerification = cleanTitle !== acquiredTitle;
-    if (image && author && date && !titleNeedsVerification && !recheck) continue;
+    const needsSubstackAttribution = substackPublicArticle &&
+      (!stored || stored.publisher_attribution_source === 'unknown');
+    if (image && author && date && !titleNeedsVerification && !recheck && !needsSubstackAttribution) continue;
 
     if (stored && !recheck || inline >= INLINE_METADATA_LIMIT) {
       seeds.push({ hash, status: 'pending', fresh: !stored,
-        force: Boolean(recheck) });
+        force: Boolean(recheck || needsSubstackAttribution) });
       continue;
     }
     inline++;
@@ -436,6 +447,8 @@ async function resolveDiscoveryMetadata(db: D1Database, source: Source, articles
           display_title: article.display_title, fresh: !stored },
         url => urls.push(url));
       article.publisher = metadata.publisher ?? article.publisher;
+      if (substackPublicArticle) article.publisher_attribution_source =
+        metadata.publisher_attribution_source ?? 'unavailable';
       const observed = publisherAdmissionEvidence({ published_at: metadata.published_at,
         publisher_restriction: metadata.publisher_restriction }, true, now);
       if (observed.deferred) {
@@ -460,16 +473,28 @@ async function resolveDiscoveryMetadata(db: D1Database, source: Source, articles
         article.display_title_origin = 'publisher';
       }
       if (!image) article.preview_metadata_checked_at = metadata.checked_at;
+      const imageDiagnostic = !image && !article.preview_url ? classifyImageDiagnostic({
+        code: metadata.image_error ?? 'preview_image_metadata_missing',
+        requestHost: metadata.image_request_host ?? new URL(article.canonical_url).hostname,
+        rejectedHost: metadata.image_rejected_host, extractionMethod: metadata.image_extraction_method,
+        upstreamStatus: metadata.image_upstream_status,
+      }) : null;
       seeds.push({ hash, status: observedMetadataOutcome({
         author: article.author ?? author, published_at: article.published_at ?? date,
         preview_url: article.preview_url ?? image,
-      }, metadata), force: true, fresh: !stored });
+      }, metadata), force: true, fresh: !stored,
+        ...(imageDiagnostic ? { imageDiagnostic, imageDiagnosticCheckedAt: metadata.checked_at } : {}) });
     } catch (error) {
       if (error instanceof HttpError && error.message.startsWith('publisher_domain_blocked:')) {
         blocked.add(hash);
         continue;
       }
-      seeds.push({ hash, status: publisherMetadataFailure(error), force: true, fresh: !stored });
+      const imageDiagnostic = !image ? classifyImageDiagnostic({
+        code: error instanceof ScanError ? error.code : error instanceof HttpError ? error.message : null,
+        requestHost: new URL(article.canonical_url).hostname, extractionMethod: 'article_head',
+      }) : null;
+      seeds.push({ hash, status: publisherMetadataFailure(error), force: true, fresh: !stored,
+        ...(imageDiagnostic ? { imageDiagnostic, imageDiagnosticCheckedAt: now } : {}) });
     } finally {
       article.publisher_resolved_urls = [...new Set([...(article.publisher_resolved_urls ?? []), ...urls])];
     }
@@ -492,7 +517,7 @@ type SafeD1Failure = { reason: string; sqlite_code: string | null };
 
 // D1 exceptions can embed SQL text and parameter values. Never log or persist
 // an unfiltered message, stack, or cause. Only emit fixed, allow-listed labels.
-function safeD1Failure(error: unknown): SafeD1Failure {
+export function safeD1Failure(error: unknown): SafeD1Failure {
   const messages: string[] = [];
   const visited = new Set<unknown>();
   let current: unknown = error;
@@ -512,7 +537,7 @@ function safeD1Failure(error: unknown): SafeD1Failure {
     [/expression tree is too (?:large|deep)/i, 'expression_tree_limit'],
     [/parser stack overflow/i, 'parser_stack_overflow'],
     [/statement too long|sql statement too long/i, 'statement_too_long'],
-    [/incorrect number of bindings|wrong number of (?:bindings|parameters)/i, 'binding_count'],
+    [/incorrect number of bindings|wrong number of (?:parameter bindings|bindings|parameters)|expected \d+ (?:bindings|parameters)/i, 'binding_count'],
     [/bind or column index out of range/i, 'binding_range'],
     [/foreign key constraint failed/i, 'foreign_key_constraint'],
     [/unique constraint failed/i, 'unique_constraint'],
@@ -666,6 +691,10 @@ export async function runSourceScan(db: D1Database, sourceKey: string, routeKey:
     // At most article, possible-duplicate hold and provider-evidence statements per item remain
     // below D1's batch bound, and their stable order makes an earlier same-batch insert visible.
     for (const article of unique.values()) {
+      if (isSubstackPublisherDomain(source) && !isPublicSubstackArticleUrl(article.canonical_url, source)) {
+        filtered++;
+        continue;
+      }
       if (blockedHosts.has(publisherHostname(article.canonical_url)) ||
           blockedHosts.has(publisherHostname(article.original_url))) {
         filtered++;
@@ -683,21 +712,36 @@ export async function runSourceScan(db: D1Database, sourceKey: string, routeKey:
     stage = 'article_metadata';
     const observedHashes = acceptedArticles.map(article => article.canonical_url_hash);
     const existing = new Map(observedHashes.length === 0 ? [] : (await db.prepare(`
-      SELECT id, title, source_key, canonical_url_hash, og_image_url, author, published_at, image_policy, preview_metadata_checked_at
-      FROM media_articles WHERE canonical_url_hash IN (SELECT value FROM json_each(?))`)
+      WITH requested(hash) AS (SELECT value FROM json_each(?))
+      SELECT a.id, a.title, a.source_key, requested.hash AS observed_hash, a.canonical_url_hash,
+        a.og_image_url, a.author, a.published_at, a.image_policy, a.preview_metadata_checked_at,
+        a.publisher_attribution_source
+      FROM requested JOIN media_articles a ON a.canonical_url_hash = requested.hash
+      UNION ALL
+      SELECT a.id, a.title, a.source_key, requested.hash AS observed_hash, a.canonical_url_hash,
+        a.og_image_url, a.author, a.published_at, a.image_policy, a.preview_metadata_checked_at,
+        a.publisher_attribution_source
+      FROM requested JOIN media_article_identity_aliases alias ON alias.canonical_url_hash = requested.hash
+      JOIN media_articles a ON a.id = alias.article_id`)
       .bind(JSON.stringify(observedHashes)).all<ExistingMetadataState>()).results
-      .map(row => [row.canonical_url_hash, row] as const));
+      .map(row => [row.observed_hash, row] as const));
     const activeHoldOwners = new Map(observedHashes.length === 0 ? [] : (await db.prepare(`
-      SELECT canonical_url_hash, source_key FROM ${ADMISSION_TABLE}
-      WHERE canonical_url_hash IN (SELECT value FROM json_each(?)) AND released_at IS NULL`)
-      .bind(JSON.stringify(observedHashes)).all<{ canonical_url_hash: string; source_key: string }>()).results
-      .map(row => [row.canonical_url_hash, row.source_key] as const));
+      WITH requested(hash) AS (SELECT value FROM json_each(?))
+      SELECT d.canonical_url_hash AS observed_hash, d.source_key FROM requested
+      JOIN ${ADMISSION_TABLE} d ON d.canonical_url_hash = requested.hash AND d.released_at IS NULL
+      UNION ALL
+      SELECT requested.hash AS observed_hash, d.source_key FROM requested
+      JOIN media_article_identity_aliases alias ON alias.canonical_url_hash = requested.hash
+      JOIN media_articles a ON a.id = alias.article_id
+      JOIN ${ADMISSION_TABLE} d ON d.canonical_url_hash = a.canonical_url_hash AND d.released_at IS NULL`)
+      .bind(JSON.stringify(observedHashes)).all<{ observed_hash: string; source_key: string }>()).results
+      .map(row => [row.observed_hash, row.source_key] as const));
     const activeHolds = new Set(activeHoldOwners.keys());
-    const occupied = [...existing.values()].filter(row => !activeHolds.has(row.canonical_url_hash) &&
+    const occupied = [...existing.entries()].filter(([hash, row]) => !activeHolds.has(hash) &&
       publisherAdmissionEvidence(row, true, now).deferred);
     if (occupied.length) {
-      const legacyHolds = await articleAdmissions(db, occupied.map(row => row.id));
-      for (const row of occupied) if (legacyHolds.get(row.id)) activeHolds.add(row.canonical_url_hash);
+      const legacyHolds = await articleAdmissions(db, occupied.map(([, row]) => row.id));
+      for (const [hash, row] of occupied) if (legacyHolds.get(row.id)) activeHolds.add(hash);
     }
     const metadata = await resolveDiscoveryMetadata(db, source, acceptedArticles, existing, activeHolds, now);
     filtered += metadata.blocked.size;
@@ -752,7 +796,8 @@ export async function runSourceScan(db: D1Database, sourceKey: string, routeKey:
         article, matchedRules, approvalObservationKey, now));
     }
     const admitted = new Set(acceptedHashes);
-    const metadataSeeds = metadata.seeds.filter(seed => admitted.has(seed.hash));
+    const metadataSeeds = metadata.seeds.filter(seed => admitted.has(seed.hash) &&
+      (!existing.get(seed.hash) || existing.get(seed.hash)?.canonical_url_hash === seed.hash));
     if (metadataSeeds.length) statements.push(seedArticleMetadataWork(db, metadataSeeds, now));
     const eligibleCountSql = (newIdentity: boolean): string => {
       const rows = acceptedArticles.filter(article => existingHashes.has(article.canonical_url_hash) !== newIdentity);
