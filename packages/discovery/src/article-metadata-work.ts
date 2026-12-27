@@ -38,7 +38,7 @@ export const metadataEditProtectedSql = (articleId: string,
         ('operator_confirmed_publisher_url', 'protected_clear', 'automatic_selection_restored') OR
       (json_type(metadata_json, '$.after.image') = 'null' AND
         json_type(metadata_json, '$.before.image') = 'text'))))`;
-    return `EXISTS (
+    return `(EXISTS (
       SELECT 1 FROM media_article_events edit
       WHERE edit.article_id = ${articleId} AND edit.event_type = 'edited' AND edit.actor_type = 'admin'
         AND edit.id = (SELECT max(image_event.id) FROM media_article_events image_event
@@ -47,7 +47,11 @@ export const metadataEditProtectedSql = (articleId: string,
               .replaceAll('metadata_json', 'image_event.metadata_json')})
         AND COALESCE(json_extract(edit.metadata_json, '$.image_provenance.acquisition'), '')
           != 'automatic_selection_restored'
-    )`;
+    ) OR EXISTS (
+      SELECT 1 FROM media_article_image_selections selected_image
+      WHERE selected_image.article_id = ${articleId}
+        AND selected_image.selection_type IN ('publisher_upload', 'independent_upload', 'protected_clear')
+    ))`;
   }
   return `EXISTS (
     SELECT 1 FROM media_article_events edit
@@ -510,7 +514,8 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
       const configured = configuredGuardianRouteKeys(source);
       if (!configured.length) {
         console.info('guardian_metadata_work', { article_id: articleId, reason: 'guardian_route_config_mismatch' });
-        await finish('disallowed');
+        await finish('disallowed', null, classifyImageDiagnostic({ code: 'guardian_route_config_mismatch',
+          requestHost: new URL(GUARDIAN_RSS_HOST).hostname, extractionMethod: 'guardian_rss' }));
         return;
       }
       await requirePublisherDomainAllowed(db, GUARDIAN_RSS_HOST);
@@ -521,7 +526,9 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
         console.info('guardian_metadata_work', { article_id: articleId, reason: lookup.reason,
           routes_checked: lookup.routes_checked.length, routes_unavailable: lookup.routes_unavailable.length });
         const retry = lookup.reason === 'guardian_rss_recovery_incomplete';
-        await finish(retry ? 'transient' : 'unavailable', retry ? nextRetry(claimed.attempts, now) : null);
+        await finish(retry ? 'transient' : 'unavailable', retry ? nextRetry(claimed.attempts, now) : null,
+          classifyImageDiagnostic({ code: lookup.reason, requestHost: new URL(GUARDIAN_RSS_HOST).hostname,
+            extractionMethod: 'guardian_rss' }));
         return;
       }
       guardianRoute = lookup.route_key;
@@ -534,7 +541,7 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
           targets.push(url);
         });
       metadata = { publisher: null, title: null, compact_title: null, author: null, published_at: null,
-        image_url: listing?.image_url ?? null, image_platform_provenance: listing?.image_platform_provenance ?? null,
+        image_url: listing?.image_url ?? null,
         image_error: listing?.image_error ?? 'preview_image_metadata_missing',
         image_request_host: listing?.image_request_host ?? 'www.iqair.com',
         image_rejected_host: listing?.image_rejected_host ?? undefined, image_extraction_method: 'first_party_listing',
@@ -615,7 +622,7 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
   }
   const statements = [
     db.prepare(`UPDATE media_articles SET title = ?, publisher = ?, publisher_attribution_source = ?, author = ?, published_at = ?,
-      image_platform_provenance = CASE WHEN og_image_url IS NULL AND ? IS NOT NULL THEN ?
+      image_platform_provenance = CASE WHEN og_image_url IS NULL AND ? IS NOT NULL THEN NULL
         ELSE image_platform_provenance END,
       og_image_url = ?, display_title = ?, display_title_origin = CASE
         WHEN display_title IS NULL AND ? IS NOT NULL THEN 'publisher' ELSE display_title_origin END,
@@ -633,7 +640,7 @@ export async function enrichPersistedArticle(db: D1Database, articleId: number):
           AND w.lease_token = ?)
         AND ${publisherAdmissionSql(targets)} AND ${admissionOpenSql('media_articles.canonical_url_hash')}
         RETURNING id`)
-      .bind(title, publisher, publisherAttribution, author, publishedAt, image, metadata.image_platform_provenance ?? null,
+      .bind(title, publisher, publisherAttribution, author, publishedAt, image,
         image, compact, compact, image, at, at,
         row.id, row.revision, row.source_key, row.image_policy, row.title, row.publisher,
         row.author, row.published_at, row.og_image_url, row.display_title, row.publisher_name_manual,

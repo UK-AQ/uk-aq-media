@@ -1,6 +1,5 @@
 import {
-  canonicalizeUrl, HttpError, inspectPreviewImageUrl, imageDomainCheckTargets, previewImageProvenance,
-  publisherHttpsUrl, remotePreviewUrl, type Source,
+  canonicalizeUrl, fallbackImageUrl, HttpError, imageDomainCheckTargets, publisherHttpsUrl, type Source,
 } from '@uk-aq-media/core';
 import { extractFirstPartyListingImages } from './first-party-listing-image';
 import { safeDiagnosticHostname } from './image-diagnostics';
@@ -43,7 +42,7 @@ function rememberListing(key: string, requestHost: string, images: Map<string, s
 export async function recoverIqairNewsroomImage(articleUrl: string,
   source: Pick<Source, 'source_key' | 'canonical_domain' | 'image_policy'>,
   requireAllowedUrl: (url: string) => Promise<void>): Promise<{
-    image_url: string | null; image_platform_provenance: string | null;
+    image_url: string | null;
     image_error: string | null; image_request_host: string; image_rejected_host?: string | null;
   } | null> {
   if (source.canonical_domain !== 'iqair.com' || source.image_policy !== 'remote_preview') return null;
@@ -90,24 +89,24 @@ export async function recoverIqairNewsroomImage(articleUrl: string,
 
   const requestHost = page.requestHost;
   const candidates = page.images.get(expected);
-  if (candidates === null) return { image_url: null, image_platform_provenance: null,
+  if (candidates === null) return { image_url: null,
     image_error: 'preview_image_metadata_ambiguous', image_request_host: requestHost };
-  if (!candidates?.length) return { image_url: null, image_platform_provenance: null,
+  if (!candidates?.length) return { image_url: null,
     image_error: 'preview_image_metadata_missing', image_request_host: requestHost };
 
   const raw = candidates[0]!;
   let candidate: string;
   try { candidate = new URL(raw, IQAIR_NEWSROOM_URL).href; }
-  catch { return { image_url: null, image_platform_provenance: null,
+  catch { return { image_url: null,
     image_error: 'invalid_preview_image_url', image_request_host: requestHost };
   }
-  const inspected = inspectPreviewImageUrl(candidate, source);
-  if (!inspected.url) return { image_url: null, image_platform_provenance: null,
-    image_error: inspected.reason ?? 'invalid_preview_image_url', image_request_host: requestHost,
+  const image = fallbackImageUrl(candidate, source);
+  if (!image) return { image_url: null,
+    image_error: 'fallback_image_unverified', image_request_host: requestHost,
     image_rejected_host: safeCandidateHost(candidate) };
-  let blockedTarget = inspected.url;
+  let blockedTarget = image;
   try {
-    for (const target of imageDomainCheckTargets(inspected.url)) {
+    for (const target of imageDomainCheckTargets(image)) {
       blockedTarget = target;
       await requireAllowedUrl(target);
     }
@@ -119,8 +118,5 @@ export async function recoverIqairNewsroomImage(articleUrl: string,
     }
     throw error;
   }
-  return { image_url: remotePreviewUrl(inspected.url, source),
-    image_platform_provenance: previewImageProvenance(inspected.url, source, {
-      [inspected.platform ?? 'shopify']: inspected.tenantId ?? null,
-    }), image_error: null, image_request_host: requestHost };
+  return { image_url: image, image_error: null, image_request_host: requestHost };
 }

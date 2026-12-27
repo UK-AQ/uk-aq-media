@@ -2,17 +2,16 @@ import { threadsArticleState } from './threads';
 import {
   ArticleStatus, AuthorRuleSchema, HttpError, ImagePolicy,
   PublicationPolicy, domainBlockedSql, domainBoundarySql, normalisedHostnameSql,
-  publisherAdmissionSql, publisherDomainsSql, requirePublisherDomainAllowed,
+  publisherAdmissionSql, publisherDomainsSql, requirePublisherDomainAllowed, blockedPublisherHosts, sha256,
   BLUESKY_IN_PROGRESS_SQL, BLUESKY_RECONCILIATION_REQUIRED_SQL, blueskyPublicationStatusLabel,
   canonicalizeUrl, canonicalUrlHash, json,
-  hasPermittedPresentationImage, indexSyndicationHashes, loadSource, localCopyPermissionsMatch,
-  imageDomainCheckTargets, isPublisherTenantImageCdnUrl, normaliseArticleAuthorForStorage, permitsImageMetadata, publisherHttpsUrl,
-  inspectPreviewImageUrl, isPublicSubstackArticleUrl, isSharedPlatformImageUrl, isSubstackDeliveryImageUrl,
-  isSubstackInboxUrl, isSubstackPublisherDomain,
-  previewImageProvenance, storedImagePlatformTenants, storedRemotePreviewUrl,
+  indexSyndicationHashes, loadSource, localCopyPermissionsMatch,
+  imageDomainCheckTargets, isOperatorSelectedImage, normaliseArticleAuthorForStorage, permitsImageMetadata, publisherHttpsUrl,
+  isPublicSubstackArticleUrl, isSubstackInboxUrl, isSubstackPublisherDomain, publicImageUrl, storedRemotePreviewUrl,
+  operatorSelectedImageUrl, operatorSelectedImageProvenance,
   readBoundedImageResponse, readRemotePreviewImage, RemotePreviewImageError,
   sourcePresentationPlaceholderPath,
-  remotePreviewUrl, storeLocalImage, validateLocalImageBytes, z,
+  localImageObjectKey, validateLocalImageBytes, z,
   reconcileHomepageLatestSix, reconcileHomepageLatestSixStatement,
   SourceSchema, reviewHeadlineClass,
   type Status,
@@ -26,7 +25,7 @@ import {
   configuredNewsIndexRoute, NEWS_INDEX_SOURCE_KEYS, newsIndexSourceMatches,
   configuredGuardianRouteKeys, configuredPublisherRssRouteKeys, hostnamePublisherLabel,
   metadataEditProtectedSql, metadataWorkSourceEligible, seedArticleMetadataWork, selectMetadataRepair, storedGuardianRssRoutes,
-  normaliseMetadataText, normalisePublisherHeadline, permitsPublisherHtml, publisherPublicationDate, publisherRssMetadata, resolvePublisherMetadata,
+  normaliseMetadataText, normalisePublisherHeadline, publisherPublicationDate, publisherRssMetadata, resolvePublisherMetadata,
   boundedImageDiagnosticJson, classifyImageDiagnostic, safeDiagnosticHostname, safeD1Failure,
   withPublisherRetryGate, ScanError,
   verifiedPublisherName, type PublisherMetadata,
@@ -136,7 +135,38 @@ const OperatorImageIdentity = z.object({
   confirm_article_image_and_rights: z.literal(true),
 }).strict();
 const MetadataPreviewBody = z.object({ operator_image_identity: OperatorImageIdentity.optional(),
+  expected_revision: z.number().int().nonnegative().optional(),
   render_image: z.boolean().default(false) }).strict();
+const ImageSelectionUpload = z.object({
+  selection_type: z.enum(['publisher_upload', 'independent_upload']),
+  confirm_article_image_and_rights: z.literal(true),
+  source_image_url: z.string().max(2048).nullable().optional(),
+  rights_basis: z.string().trim().min(1).max(1000).optional(),
+  origin_type: z.enum(['owned', 'licensed']).optional(),
+  origin_reference: z.string().trim().max(1000).optional(),
+  credit_required: z.boolean().optional(),
+  credit: z.string().trim().max(500).optional(),
+  modified: z.boolean(),
+  public_website_use: z.boolean().optional(),
+}).strict().superRefine((value, context) => {
+  if (value.selection_type === 'independent_upload') {
+    if (!value.rights_basis) context.addIssue({ code: 'custom', message: 'independent_image_rights_basis_required' });
+    if (value.origin_type === 'licensed' && !value.origin_reference) context.addIssue({ code: 'custom', message: 'independent_image_origin_reference_required' });
+    if (!value.origin_type) context.addIssue({ code: 'custom', message: 'independent_image_origin_required' });
+    if (typeof value.credit_required !== 'boolean') context.addIssue({ code: 'custom', message: 'independent_image_credit_decision_required' });
+    if (value.credit_required && !value.credit) {
+      context.addIssue({ code: 'custom', message: 'independent_image_credit_required' });
+    }
+  }
+  if (value.selection_type === 'publisher_upload' && !value.source_image_url && !value.origin_reference)
+    context.addIssue({ code: 'custom', message: 'publisher_image_origin_reference_required' });
+  if (value.selection_type === 'publisher_upload' &&
+      (value.rights_basis !== undefined || value.origin_type !== undefined ||
+        value.credit_required !== undefined || value.credit !== undefined ||
+        value.public_website_use !== undefined)) {
+    context.addIssue({ code: 'custom', message: 'publisher_image_rights_use_policy_evidence' });
+  }
+});
 export const MetadataApplyBody = z.object({
   expected_current_image_url: z.string().max(2048).nullable(),
   expected_proposed_image_url: z.url().max(2048).nullable(),
@@ -558,20 +588,35 @@ async function addReviewEvidence(db: D1Database, rows: Record<string, unknown>[]
 
 async function articleDetail(db: D1Database, id: number, env?: MediaAdminEnv): Promise<Response> {
   const article = await db.prepare(`SELECT a.*, s.name AS source_name,
+      EXISTS(SELECT 1 FROM media_dashboard_image_eligible_articles ready WHERE ready.article_id=a.id) AS dashboard_image_eligible,
+      EXISTS(SELECT 1 FROM media_legacy_image_domain_blocked_articles blocked WHERE blocked.article_id=a.id) AS legacy_image_domain_blocked,
+      EXISTS(SELECT 1 FROM media_bluesky_thumbnail_eligible_articles ready WHERE ready.article_id=a.id) AS bluesky_image_eligible,
       (a.status IN ('pending', 'rejected', 'hidden') AND ${admissionApprovalSql('a.id')}) AS can_approve,
       s.canonical_domain, s.publication_policy AS source_publication_policy,
       s.content_fetch_policy AS source_content_fetch_policy,
       s.ai_content_policy AS source_ai_content_policy,
       s.image_policy AS source_image_policy,
+      s.retired_at AS source_retired_at,
       ${metadataEditProtectedSql('a.id', 'image')} AS publisher_image_protected,
       li.source_image_url AS local_image_source_url,
       li.content_sha256 AS local_image_content_sha256,
       li.content_type AS local_image_content_type,
       li.byte_size AS local_image_byte_size,
       li.acquisition_method AS local_image_acquisition_method,
-      li.stored_at AS local_image_stored_at
+      li.stored_at AS local_image_stored_at,
+      selected.selection_type AS selected_image_type, selected.stored_selection_type AS selected_image_original_type,
+      selected.source_image_url AS selected_image_source_url,
+      selected.content_sha256 AS selected_image_content_sha256,
+      selected.content_type AS selected_image_content_type,
+      selected.byte_size AS selected_image_byte_size,
+      selected.rights_json AS selected_image_rights_json,
+      selected.provenance_json AS selected_image_provenance_json,
+      selected.selected_at AS selected_image_selected_at,
+      work.image_diagnostic_json, work.image_diagnostic_checked_at
     FROM media_articles a JOIN media_sources s ON s.source_key = a.source_key
+    LEFT JOIN media_article_metadata_work work ON work.article_id = a.id
     LEFT JOIN media_article_local_images li ON li.article_id = a.id
+    LEFT JOIN media_article_current_image_selections selected ON selected.article_id = a.id
     WHERE a.id = ?`).bind(id).first<Record<string, unknown>>();
   if (!article) throw new HttpError(404, 'article_not_found');
   const [events, evidence, bluesky, blueskyCount, facebook, facebookCount,
@@ -638,14 +683,11 @@ async function articleDetail(db: D1Database, id: number, env?: MediaAdminEnv): P
     status_label: blueskyPublicationStatusLabel(String(row.status), row.last_error_code),
     post_url: typeof row.post_uri === 'string' && row.post_uri.startsWith('at://')
       ? `https://bsky.app/profile/ukaq.co.uk/post/${row.post_uri.split('/').at(-1)}` : null }));
-  const retainedLocalImage = article.image_policy === 'local_copy_permitted' &&
+  const retainedLocalImage = !article.selected_image_type && article.image_policy === 'local_copy_permitted' &&
     article.source_image_policy === 'local_copy_permitted' &&
     article.local_image_source_url === article.og_image_url &&
     typeof article.local_image_content_sha256 === 'string';
-  const thumbnailEligible = article.og_image_url !== null && (
-    (article.image_policy === 'remote_preview' && article.source_image_policy === 'remote_preview') ||
-    (article.image_policy === 'local_copy_permitted' &&
-      article.source_image_policy === 'local_copy_permitted'));
+  const thumbnailEligible = Boolean(article.bluesky_image_eligible);
   const manualPostReason = article.status === 'pending' ? 'pending_approved'
     : article.status === 'rejected' ? 'rejected_repost'
     : article.status === 'hidden' ? 'unhidden_repost' : null;
@@ -665,16 +707,7 @@ async function articleDetail(db: D1Database, id: number, env?: MediaAdminEnv): P
       hasUnknownRemoteState: (facebookCount?.unknown_remote_count ?? 0) > 0,
       postCount: facebookCount?.post_count ?? 0 },
     facebookCheck?.failures[0]?.error ?? null);
-  const presentationImage = hasPermittedPresentationImage({
-    source_key: String(article.source_key),
-    og_image_url: typeof article.og_image_url === 'string' ? article.og_image_url : null,
-    article_image_policy: String(article.image_policy),
-    source_image_policy: String(article.source_image_policy),
-    local_image_source_url: typeof article.local_image_source_url === 'string'
-      ? article.local_image_source_url : null,
-    local_image_content_sha256: typeof article.local_image_content_sha256 === 'string'
-      ? article.local_image_content_sha256 : null,
-  });
+  const presentationImage = Boolean(article.dashboard_image_eligible);
   const articleResponse = { ...article };
   let imageAcquisition: string | null = null;
   let imageSelectedAt: string | null = null;
@@ -710,6 +743,17 @@ async function articleDetail(db: D1Database, id: number, env?: MediaAdminEnv): P
     imageAcquisition = null;
     imageValidation = 'publisher_metadata_observed';
   }
+  if (article.selected_image_type) {
+    imageAcquisition = typeof article.selected_image_type === 'string'
+      ? article.selected_image_type : imageAcquisition;
+    imageSelectedAt = typeof article.selected_image_selected_at === 'string'
+      ? article.selected_image_selected_at : imageSelectedAt;
+    imageValidation = article.selected_image_type === 'domain_blocked' ? 'blocked_image_domain'
+      : article.selected_image_type === 'identity_invalidated' ? 'identity_revalidation_required'
+      : article.selected_image_type === 'protected_clear'
+      ? 'not_selected' : 'retrieved_and_validated';
+    if (article.selected_image_type === 'protected_clear') imageProtectionAction = 'protected_clear';
+  }
   const currentImageHost = typeof article.og_image_url === 'string'
     ? safeDiagnosticHostname((() => { try { return new URL(article.og_image_url as string).hostname; } catch { return null; } })())
     : null;
@@ -719,8 +763,21 @@ async function articleDetail(db: D1Database, id: number, env?: MediaAdminEnv): P
   if (env) await addReviewEvidence(db, [articleResponse]);
   for (const key of ['local_image_source_url', 'local_image_content_sha256',
     'local_image_content_type', 'local_image_byte_size', 'local_image_acquisition_method',
-    'local_image_stored_at']) delete articleResponse[key];
+    'local_image_stored_at', 'selected_image_type', 'selected_image_original_type', 'selected_image_source_url', 'selected_image_content_sha256',
+    'selected_image_content_type', 'selected_image_byte_size', 'selected_image_rights_json',
+    'selected_image_provenance_json', 'selected_image_selected_at',
+    'image_diagnostic_json', 'image_diagnostic_checked_at']) delete articleResponse[key];
+  let selectedImageRights: Record<string, unknown> | null = null;
+  let selectedImageProvenance: Record<string, unknown> | null = null;
+  try { selectedImageRights = article.selected_image_rights_json
+    ? JSON.parse(String(article.selected_image_rights_json)) as Record<string, unknown> : null; }
+  catch { selectedImageRights = null; }
+  try { selectedImageProvenance = article.selected_image_provenance_json
+    ? JSON.parse(String(article.selected_image_provenance_json)) as Record<string, unknown> : null; }
+  catch { selectedImageProvenance = null; }
   return json({ article: { ...articleResponse, admission_hold: admissionHold,
+    image_failure: article.dashboard_image_eligible ? null
+      : recordedImageFailure(article.image_diagnostic_json, article.image_diagnostic_checked_at),
     can_approve: Boolean(article.can_approve) && !admissionHold, local_image: {
       exists: retainedLocalImage,
       content_type: retainedLocalImage ? article.local_image_content_type : null,
@@ -739,9 +796,19 @@ async function articleDetail(db: D1Database, id: number, env?: MediaAdminEnv): P
       protection_action: imageProtectionAction,
       validation: imageValidation ?? (article.og_image_url ? 'publisher_metadata_observed' : 'not_selected'),
     },
+    image_selection: article.selected_image_type ? {
+      type: article.selected_image_type,
+      original_type: article.selected_image_original_type,
+      source_image_url: article.selected_image_source_url,
+      content_type: article.selected_image_content_type,
+      byte_size: article.selected_image_byte_size,
+      content_sha256: article.selected_image_content_sha256,
+      rights: selectedImageRights,
+      provenance: selectedImageProvenance,
+      selected_at: article.selected_image_selected_at,
+    } : null,
     admin_preview_image_path: presentationImage ? `/admin/articles/${id}/image` : null,
-    admin_preview_image_version: retainedLocalImage
-      ? article.local_image_content_sha256 : article.updated_at },
+    admin_preview_image_version: presentationImage ? adminImageVersion(article.revision, article.updated_at) : null },
     possible_duplicate: possibleDuplicate ? {
       active: possibleDuplicate.resolved_at === null,
       candidate_article_id: possibleDuplicate.candidate_article_id,
@@ -1424,7 +1491,10 @@ async function applyArticleIdentityCorrection(request: Request, db: D1Database,
       canonical_url_hash: proposed.target_canonical_url_hash,
       original_url: proposed.target_canonical_url, publisher: proposed.target_publisher,
       publisher_attribution_source: proposed.target_publication_attribution_source },
-    preserved_aliases: proposed.aliases.map(alias => ({ url: alias.url, type: alias.type })) });
+    preserved_aliases: proposed.aliases.map(alias => ({ url: alias.url, type: alias.type })),
+    before_image_selection: await imageSelectionAudit(db, articleId),
+    before_publisher_image: await db.prepare(`SELECT og_image_url, image_platform_provenance FROM media_articles WHERE id=?`).bind(articleId).first(),
+    after_image_selection: { mode: 'protected_clear', reason: 'identity_revalidation_required' } });
   const correctionGuardSql = `EXISTS (SELECT 1 FROM media_articles a
     JOIN media_sources old_source ON old_source.source_key = a.source_key
     WHERE a.id = ? AND a.revision = ? AND a.source_key = ? AND a.canonical_url = ?
@@ -1609,6 +1679,15 @@ async function setArticlePublishedAt(request: Request, db: D1Database, id: numbe
     revision: event.revision }, replayed: false, changed: true });
 }
 
+/** Why the last image check found no usable image, or null when no reason was recorded. */
+function recordedImageFailure(raw: unknown, checkedAt: unknown): { code: string; checked_at: string | null } | null {
+  if (typeof raw !== 'string') return null;
+  try {
+    const diagnostic = classifyImageDiagnostic(JSON.parse(raw) as { code: unknown });
+    return diagnostic ? { code: diagnostic.code, checked_at: typeof checkedAt === 'string' ? checkedAt : null } : null;
+  } catch { return null; }
+}
+
 async function listArticles(db: D1Database, search: URLSearchParams): Promise<Response> {
   const limit = limitFrom(search);
   const parsedSort = ArticleSort.safeParse(search.get('sort') ?? 'published_desc');
@@ -1638,7 +1717,7 @@ async function listArticles(db: D1Database, search: URLSearchParams): Promise<Re
   const hasImage = search.get('has_image');
   if (hasImage !== null) {
     if (!['yes', 'no'].includes(hasImage)) throw new HttpError(400, 'invalid_has_image');
-    where.push(hasImage === 'yes' ? 'a.og_image_url IS NOT NULL' : 'a.og_image_url IS NULL');
+    where.push(`${hasImage === 'no' ? 'NOT ' : ''}EXISTS (SELECT 1 FROM media_dashboard_image_eligible_articles ready WHERE ready.article_id=a.id)`);
   }
   const titleStates = csvValues(search, 'title_state');
   if (titleStates.length) {
@@ -1719,6 +1798,10 @@ async function listArticles(db: D1Database, search: URLSearchParams): Promise<Re
       a.ai_title_decided_at, a.publisher, a.author,
       a.published_at, a.discovered_at, a.approved_at, a.updated_at, a.status,
       a.revision, a.approval_method, a.approval_author_rule_key, a.og_image_url,
+      EXISTS (SELECT 1 FROM media_dashboard_image_eligible_articles ready WHERE ready.article_id=a.id) AS dashboard_image_eligible,
+      EXISTS(SELECT 1 FROM media_legacy_image_domain_blocked_articles blocked WHERE blocked.article_id=a.id) AS legacy_image_domain_blocked,
+      selected.selection_type AS selected_image_type,
+      selected.content_sha256 AS selected_image_content_sha256,
       (a.status IN ('pending', 'rejected', 'hidden') AND ${admissionApprovalSql('a.id')}) AS can_approve,
       CASE WHEN d.canonical_url_hash IS NOT NULL THEN json_object(
         'canonical_url_hash', d.canonical_url_hash, 'future_at', d.future_at, 'restriction', d.restriction,
@@ -1736,6 +1819,7 @@ async function listArticles(db: D1Database, search: URLSearchParams): Promise<Re
       possible_duplicate.resolution AS possible_duplicate_resolution,
       li.source_image_url AS local_image_source_url,
       li.content_sha256 AS local_image_content_sha256,
+      work.image_diagnostic_json, work.image_diagnostic_checked_at,
       (SELECT count(*) FROM media_bluesky_publications bp
         WHERE bp.article_id = a.id AND bp.status = 'posted')
         AS bluesky_post_count,
@@ -1769,6 +1853,8 @@ async function listArticles(db: D1Database, search: URLSearchParams): Promise<Re
           WHERE alias.canonical_url_hash = candidate.canonical_url_hash AND alias.article_id = a.id))
         ORDER BY candidate.last_seen_at DESC LIMIT 1)
     LEFT JOIN media_article_local_images li ON li.article_id = a.id
+    LEFT JOIN media_article_metadata_work work ON work.article_id = a.id
+    LEFT JOIN media_article_current_image_selections selected ON selected.article_id = a.id
     ${grouped ? '' : [filter, seek ? `${filter ? 'AND' : 'WHERE'} ${seek}` : ''].join(' ')}
     ORDER BY ${spec.expression} ${spec.direction}, a.id ${spec.direction} ${grouped ? '' : 'LIMIT ?'}`;
   const { results } = await db.prepare(sql).bind(...binds, limit + 1).all<Record<string, unknown>>();
@@ -1776,29 +1862,21 @@ async function listArticles(db: D1Database, search: URLSearchParams): Promise<Re
   const rows: Array<Record<string, unknown>> = results.slice(0, limit).map(row => {
     const { local_image_source_url: localSourceUrl,
       local_image_content_sha256: localContentSha256, admission_hold_json: admissionHold,
-      syndication_group_json: groupJson, ...publicRow } = row;
+      syndication_group_json: groupJson, image_diagnostic_json: imageDiagnostic,
+      image_diagnostic_checked_at: imageCheckedAt, ...publicRow } = row;
     return { ...publicRow,
+      image_failure: row.dashboard_image_eligible ? null : recordedImageFailure(imageDiagnostic, imageCheckedAt),
       ...(grouped ? { syndication_group: typeof groupJson === 'string' ? JSON.parse(groupJson) : null } : {}),
       can_approve: Boolean(row.can_approve),
       admission_hold: typeof admissionHold === 'string'
         ? admissionDetails(JSON.parse(admissionHold) as Parameters<typeof admissionDetails>[0]) : null,
       bluesky_latest_status_label: row.bluesky_latest_status === null ? null
         : blueskyPublicationStatusLabel(String(row.bluesky_latest_status), row.bluesky_latest_error_code),
-      admin_preview_image_path: hasPermittedPresentationImage({
-      source_key: String(row.source_key),
-      og_image_url: typeof row.og_image_url === 'string' ? row.og_image_url : null,
-      article_image_policy: String(row.image_policy),
-      source_image_policy: String(row.source_image_policy),
-      local_image_source_url: typeof localSourceUrl === 'string' ? localSourceUrl : null,
-      local_image_content_sha256: typeof localContentSha256 === 'string'
-        ? localContentSha256 : null,
-    }) ? `/admin/articles/${row.id}/image` : null,
-    local_image_exists: row.image_policy === 'local_copy_permitted' &&
-      row.source_image_policy === 'local_copy_permitted' &&
-      localSourceUrl === row.og_image_url && typeof localContentSha256 === 'string',
-    admin_preview_image_version: row.image_policy === 'local_copy_permitted' &&
-      row.source_image_policy === 'local_copy_permitted' &&
-      localSourceUrl === row.og_image_url ? localContentSha256 : row.updated_at };
+      admin_preview_image_path: row.dashboard_image_eligible ? `/admin/articles/${row.id}/image` : null,
+      local_image_exists: !row.selected_image_type && row.image_policy === 'local_copy_permitted' &&
+        row.source_image_policy === 'local_copy_permitted' &&
+        localSourceUrl === row.og_image_url && typeof localContentSha256 === 'string',
+      admin_preview_image_version: row.dashboard_image_eligible ? adminImageVersion(row.revision, row.updated_at) : null };
   });
   await addReviewEvidence(db, rows);
   const last = rows.at(-1);
@@ -1929,23 +2007,36 @@ async function lookupArticle(request: Request, db: D1Database): Promise<Response
   if (substack && !verifiedSubstackUrl(identity.canonicalUrl, source)) {
     throw new HttpError(409, 'substack_public_article_url_required');
   }
-  await requirePublisherDomainAllowed(db, identity.canonicalUrl);
-  await requirePublisherDomainAllowed(db, parsed.data.url);
+  for (const target of new Set([identity.canonicalUrl, parsed.data.url])) {
+    await requirePublisherDomainAllowed(db, target);
+  }
   let metadata: PublisherMetadata | null = null;
   let metadataError: string | null = null;
   const article = { canonical_url: identity.canonicalUrl, original_url: parsed.data.url };
   const existingHold = admissionDetails(await loadAdmission(db, identity.hash));
   if (existingHold) return json({ existing: false, can_add: false, can_add_approved: false,
     admission_hold: existingHold });
+  // A fresh manual lookup keeps its bounded publisher admission check. The
+  // former full enrichment path also selected and synchronously verified image
+  // bytes before returning a form whose title/date/author/image fields are
+  // optional. Keep the Substack public-article check; other lookups request no
+  // optional author/date/image enrichment and leave those fields to the editor.
   const targets: string[] = [];
-  try { metadata = await fetchMetadata(db, null, article, source,
-    substack ? { title: '', author: null, published_at: null, image_url: null,
-      verifyAccess: true, needAuthor: false, needDate: false, needImage: false } : undefined,
-    url => targets.push(url)); }
-  catch (error) {
+  let metadataRetry: HttpError['retry'];
+  const metadataStarted = performance.now();
+  if (!substack) metadataError = 'optional_image_deferred';
+  try {
+    metadata = await fetchMetadata(db, null, article, source,
+      { title: '', author: null, published_at: null, image_url: null,
+        verifyAccess: substack, needAuthor: false, needDate: false, needImage: false },
+      url => targets.push(url));
+  } catch (error) {
     if (error instanceof HttpError && error.message.startsWith('publisher_domain_blocked:')) throw error;
     metadataError = error instanceof HttpError ? error.message : 'metadata_unavailable';
+    metadataRetry = error instanceof HttpError ? error.retry : undefined;
   }
+  const metadataElapsed = Math.round(performance.now() - metadataStarted);
+  const admissionStarted = performance.now();
   if (metadata) {
     const write = recordAdmission(db, source, { ...article, canonical_url_hash: identity.hash,
       title: metadata.title ?? '', published_at: metadata.published_at, publisher: metadata.publisher ?? undefined,
@@ -1955,6 +2046,10 @@ async function lookupArticle(request: Request, db: D1Database): Promise<Response
     const hold = admissionDetails(await loadAdmission(db, identity.hash));
     if (hold) return json({ existing: false, can_add: false, can_add_approved: false, admission_hold: hold });
   }
+  console.info(JSON.stringify({ event: 'media_manual_lookup_stages', metadata_elapsed_ms: metadataElapsed,
+    admission_elapsed_ms: Math.round(performance.now() - admissionStarted),
+    metadata_available: Boolean(metadata), partial: Boolean(metadata?.partial_failure),
+    substack, resolved_target_count: new Set(targets).size }));
   const substackVerified = !substack || verifiedSubstackPublicArticle(metadata);
   const publicationNameVerified = substack && verifiedSubstackPublicArticle(metadata) &&
     metadata?.publisher_attribution_source === 'public_article_metadata';
@@ -1975,6 +2070,7 @@ async function lookupArticle(request: Request, db: D1Database): Promise<Response
       publication_name_verified: publicationNameVerified,
       known: identity.source !== null, will_create_disabled_definition: identity.source === null },
     metadata: metadata ? lookupMetadata : null, metadata_error: metadataError,
+    ...(metadataRetry ? { metadata_retry: metadataRetry } : {}),
     can_add: substackVerified, can_add_approved: substackVerified });
 }
 
@@ -1998,21 +2094,15 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
   await requirePublisherDomainAllowed(db, identity.canonicalUrl);
   await requirePublisherDomainAllowed(db, parsed.data.url);
   const submittedImage = parsed.data.preview_image_url;
-  const sharedImage = submittedImage ? isSharedPlatformImageUrl(submittedImage) : false;
-  const substackImage = submittedImage ? isSubstackDeliveryImageUrl(submittedImage) : false;
-  if (substackImage && !isPublicSubstackArticleUrl(identity.canonicalUrl, source)) {
-    throw new HttpError(409, 'article_head_not_permitted');
-  }
-  const selection = submittedImage && permitsImageMetadata(source.image_policy)
-    ? inspectPreviewImageUrl(submittedImage, source) : null;
-  let preview = selection?.url ?? null;
-  if (submittedImage && !preview && !(sharedImage && (selection?.reason === 'preview_image_tenant_missing' || selection?.reason === 'preview_image_tenant_conflict'))) {
-    throw new HttpError(400, selection?.reason ?? 'invalid_preview_image_url');
-  }
+  const preview = submittedImage && permitsImageMetadata(source.image_policy)
+    ? publicImageUrl(submittedImage) : null;
+  if (submittedImage && !preview) throw new HttpError(400, 'invalid_preview_image_url');
   const targets = [identity.canonicalUrl, parsed.data.url];
   if (preview) {
-    await requirePublisherDomainAllowed(db, preview);
-    targets.push(preview);
+    for (const target of imageDomainCheckTargets(preview)) {
+      await requirePublisherDomainAllowed(db, target);
+      targets.push(target);
+    }
   }
   const now = new Date().toISOString();
   const eventKey = `admin:add:${idempotency}`;
@@ -2022,21 +2112,16 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
   const existingHold = admissionDetails(await loadAdmission(db, identity.hash));
   if (existingHold) return json({ error: 'publisher_admission_held', admission_hold: existingHold }, 409);
 
-  // Reconfirm that a submitted tenant CDN image was published for this article.
-  // The tenant path establishes publisher ownership and can contain other articles' images.
-  const dedicatedTenant = preview !== null && isPublisherTenantImageCdnUrl(preview);
-  const verifyPreview = sharedImage || dedicatedTenant || substackImage;
   let metadata: PublisherMetadata | null = null;
-  if (substack || parsed.data.publisher_display_title || verifyPreview) {
+  if (substack || parsed.data.publisher_display_title) {
     try {
       metadata = await fetchMetadata(db, null, { canonical_url: identity.canonicalUrl, original_url: parsed.data.url },
         source, { title: parsed.data.title, author: parsed.data.author ?? null,
-          published_at: parsed.data.published_at ?? null, image_url: verifyPreview ? null : preview,
+          published_at: parsed.data.published_at ?? null, image_url: preview,
           verifyAccess: substack },
         url => targets.push(url));
     } catch (error) {
-      if (verifyPreview ||
-          error instanceof HttpError && error.message.startsWith('publisher_domain_blocked:')) throw error;
+      if (error instanceof HttpError && error.message.startsWith('publisher_domain_blocked:')) throw error;
     }
   }
   const deferral = recordAdmission(db, source, { canonical_url: identity.canonicalUrl,
@@ -2056,17 +2141,6 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
   if (substack && !publicNameMatches && parsed.data.confirm_publication_name !== true) {
     throw new HttpError(409, 'substack_publication_name_confirmation_required');
   }
-  if (verifyPreview) {
-    const submitted = sharedImage && submittedImage
-      ? remotePreviewUrl(submittedImage, { ...source, canonical_url: identity.canonicalUrl }, undefined, storedImagePlatformTenants({
-        ...source, canonical_url: identity.canonicalUrl, og_image_url: metadata?.image_url, image_platform_provenance: metadata?.image_platform_provenance,
-      })) : preview;
-    if (!submitted || metadata?.image_url !== submitted) {
-      throw new HttpError(409, metadata?.image_error ?? 'metadata_proposal_changed');
-    }
-    preview = submitted;
-  }
-  const imageProvenance = preview && preview === metadata?.image_url ? metadata.image_platform_provenance ?? null : null;
   const compact = metadata?.compact_title && metadata.compact_title === parsed.data.publisher_display_title
     ? metadata.compact_title : null;
   const statements: D1PreparedStatement[] = [];
@@ -2090,9 +2164,9 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
     (source_key, canonical_url, canonical_url_hash, original_url, title, publisher,
      publisher_attribution_source, author,
      published_at, discovered_at, last_seen_at, status, review_level, approval_method,
-     approval_author_rule_key, og_image_url, image_platform_provenance, image_policy, display_title, display_title_origin, approved_at, revision,
+     approval_author_rule_key, og_image_url, image_policy, display_title, display_title_origin, approved_at, revision,
      mutation_key, created_at, updated_at, publisher_name_manual, identity_manual)
-    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?
+    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?
     WHERE ${publisherAdmissionSql(targets)}
       AND EXISTS (SELECT 1 FROM media_sources s WHERE s.source_key = ? AND s.retired_at IS NULL
         AND s.image_policy = ? AND s.canonical_domain = ?)
@@ -2102,7 +2176,7 @@ async function createManualArticle(request: Request, db: D1Database): Promise<Re
       substack ? publicNameMatches ? 'public_article_metadata' : 'operator_confirmed' : 'unknown', author,
       normaliseManualPublishedAt(parsed.data.published_at ?? null), now, now,
       parsed.data.initial_status, source.review_level, approved ? 'manual' : null,
-      preview, imageProvenance, source.image_policy, compact, compact ? 'publisher' : null,
+      preview, source.image_policy, compact, compact ? 'publisher' : null,
       approved ? now : null, eventKey, now, now, Number(substack && !publicNameMatches),
       Number(substack), sourceKey, source.image_policy, source.canonical_domain, identity.hash));
   if (metadataWorkSourceEligible({ ...source, enabled: source.enabled === 1 }, source.image_policy)) {
@@ -2251,32 +2325,11 @@ async function metadataProposals(db: D1Database, row: MetadataArticle, targets: 
   return { metadata, changes };
 }
 
-async function localCopyPublisherImageUrl(db: D1Database,
-  row: { source_key: string; canonical_domain: string; canonical_url: string;
-    article_image_policy: string; source_image_policy: string; og_image_url?: string | null;
-    image_platform_provenance?: string | null },
-  raw: string): Promise<string> {
-  if (!localCopyPermissionsMatch(row) || row.source_key === 'the-guardian') {
-    throw new HttpError(409, 'local_copy_not_permitted');
-  }
-  const url = remotePreviewUrl(raw, row, undefined,
-    raw === row.og_image_url ? storedImagePlatformTenants(row) : undefined);
-  if (!url || new URL(url).hash) throw new HttpError(400, 'invalid_local_copy_publisher_image_url');
-  const articleHost = new URL(row.canonical_url).hostname;
-  if ([articleHost, `www.${articleHost}`].includes(new URL(url).hostname) &&
-      canonicalizeUrl(url, row) === row.canonical_url) {
-    throw new HttpError(400, 'invalid_local_copy_publisher_image_url');
-  }
-  for (const target of imageDomainCheckTargets(url)) await requirePublisherDomainAllowed(db, target);
-  return url;
-}
-
 async function operatorImageIdentityMetadata(db: D1Database, row: MetadataArticle,
   input: z.infer<typeof OperatorImageIdentity>, targets: string[]): Promise<{
     metadata: PublisherMetadata; previewBytes?: Uint8Array; previewContentType?: string;
   }> {
   const raw = input.publisher_image_url;
-  if (row.source_key === 'the-guardian') throw new HttpError(409, 'manual_remote_image_not_permitted');
   if (!permitsImageMetadata(row.image_policy, row.article_image_policy)) {
     throw new HttpError(409, 'metadata_image_policy_not_permitted');
   }
@@ -2284,30 +2337,9 @@ async function operatorImageIdentityMetadata(db: D1Database, row: MetadataArticl
   if (!remotePreview && !localCopyPermissionsMatch({ ...row, source_image_policy: row.image_policy })) {
     throw new HttpError(409, 'local_copy_not_permitted');
   }
-  let tenants = storedImagePlatformTenants(row);
-  let inspected = inspectPreviewImageUrl(raw, row, undefined, tenants);
-  let evidence: PublisherMetadata | undefined;
-  const sharedCandidate = isSharedPlatformImageUrl(raw);
-  if (sharedCandidate && (!remotePreview || !inspected.url && (inspected.reason === 'preview_image_tenant_missing' || inspected.reason === 'preview_image_tenant_conflict'))) {
-    if (!permitsPublisherHtml(row)) {
-      throw new HttpError(409, 'article_head_not_permitted');
-    }
-    const existing = { title: row.title, author: row.author, published_at: row.published_at,
-      image_url: null, display_title: row.display_title, needImage: true };
-    evidence = await fetchMetadata(db, row.id, row, row, existing, target => targets.push(target));
-    tenants = storedImagePlatformTenants({ ...row, og_image_url: evidence.image_url,
-      image_platform_provenance: evidence.image_platform_provenance });
-    inspected = inspectPreviewImageUrl(raw, row, undefined, tenants);
-    if (!inspected.url) throw new HttpError(409, evidence.image_error ?? inspected.reason ?? 'metadata_proposal_changed');
-  }
-  if (!inspected.url) throw new HttpError(400, inspected.reason ?? 'invalid_preview_image_url');
-  const selectedTenants = inspected.platform && inspected.tenantId && !tenants?.exactArticleImage
-    ? { ...tenants, [inspected.platform]: inspected.tenantId } : tenants;
-  const url = remotePreviewUrl(raw, row, undefined, selectedTenants);
-  if (!url) throw new HttpError(400, inspected.reason ?? 'invalid_preview_image_url');
-  if (!remotePreview && sharedCandidate && evidence?.image_url !== url) {
-    throw new HttpError(409, evidence?.image_error ?? 'metadata_proposal_changed');
-  }
+  // Explicit confirmation is attached to this article and exact URL only.
+  const url = operatorSelectedImageUrl(raw);
+  if (!url) throw new HttpError(400, 'invalid_preview_image_url');
   const articleHost = new URL(row.canonical_url).hostname;
   if ([articleHost, `www.${articleHost}`].includes(new URL(url).hostname) &&
       canonicalizeUrl(url, row) === row.canonical_url) {
@@ -2317,17 +2349,16 @@ async function operatorImageIdentityMetadata(db: D1Database, row: MetadataArticl
     await requirePublisherDomainAllowed(db, target);
     targets.push(target);
   }
-  const provenance = previewImageProvenance(url, row, selectedTenants);
+  const provenance = operatorSelectedImageProvenance(url, row);
   let previewBytes: Uint8Array | undefined;
   let previewContentType: string | undefined;
   let imageRequestHost = new URL(url).hostname;
-  if (remotePreview) {
-    const candidateSource = { ...row, og_image_url: url, image_platform_provenance: provenance };
-    const retrieved = await readRemotePreviewImage(url, candidateSource, target => requirePublisherDomainAllowed(db, target));
-    previewBytes = retrieved.bytes;
-    previewContentType = retrieved.contentType;
-    imageRequestHost = retrieved.hosts.at(-1) ?? imageRequestHost;
-  }
+  const candidateSource = { ...row, og_image_url: url, image_platform_provenance: provenance };
+  const retrieved = await readRemotePreviewImage(url, candidateSource,
+    target => requirePublisherDomainAllowed(db, target), true);
+  previewBytes = retrieved.bytes;
+  previewContentType = retrieved.contentType;
+  imageRequestHost = retrieved.hosts.at(-1) ?? imageRequestHost;
   const metadata: PublisherMetadata = { publisher: null, title: null, compact_title: null,
     author: null, published_at: null, image_url: url, image_platform_provenance: provenance,
     image_error: null, checked_at: new Date().toISOString(),
@@ -2340,13 +2371,11 @@ async function operatorImagePreviewFailure(db: D1Database, row: MetadataArticle,
   let requestHost: string | null = null;
   try { requestHost = new URL(rawUrl).hostname; } catch { /* Use a hostless safe code. */ }
   const remoteError = error instanceof RemotePreviewImageError ? error : null;
-  const code = remoteError?.reasonCode === 'image_domain_blocked' ? 'image_domain_blocked'
-    : remoteError?.upstreamStatus ? `image_upstream_http_${remoteError.upstreamStatus}`
-    : error instanceof Error ? error.message : null;
+  const code = remoteError?.reasonCode ?? (remoteError?.upstreamStatus ? `image_upstream_http_${remoteError.upstreamStatus}`
+    : error instanceof Error ? error.message : null);
   const blockedHost = error instanceof Error && error.message.startsWith('publisher_domain_blocked:')
     ? safeDiagnosticHostname(error.message.slice('publisher_domain_blocked:'.length)) : null;
-  const rejectedCandidateHost = typeof code === 'string' &&
-    /^(?:invalid_preview_image_host|preview_image_tenant_missing|preview_image_tenant_conflict|preview_image_exact_asset_head_incomplete|invalid_preview_image_path|invalid_preview_image_url)$/.test(code)
+  const rejectedCandidateHost = code === 'invalid_preview_image_url'
     ? safeDiagnosticHostname(requestHost) : null;
   const diagnostic = classifyImageDiagnostic({ code,
     requestHost: remoteError?.requestHost ?? requestHost,
@@ -2370,12 +2399,44 @@ async function operatorImagePreviewFailure(db: D1Database, row: MetadataArticle,
     ...(error instanceof HttpError && error.retry ? { retry: error.retry } : {}) }, status);
 }
 
+// Retained bytes are content-addressed. A reference check followed by deletion
+// cannot exclude an in-flight writer, so leave unreachable bytes for safe cleanup.
+async function selectedImageAudit(db: D1Database, id: number) {
+  return db.prepare(`SELECT selected.selection_type, selected.identity_valid, selected.content_sha256, selected.rights_json,
+    selected.provenance_json FROM media_article_image_selections selected WHERE article_id = ?`)
+    .bind(id).first<{ selection_type: string; content_sha256: string | null; rights_json: string | null; provenance_json: string }>();
+}
+async function imageSelectionAudit(db: D1Database, id: number) {
+  return await selectedImageAudit(db, id) ?? db.prepare(`SELECT
+    CASE WHEN li.object_key IS NOT NULL AND li.source_image_url=a.og_image_url THEN 'legacy_retained'
+      WHEN a.og_image_url IS NOT NULL THEN 'publisher_metadata' ELSE 'unselected' END AS selection_type,
+    a.og_image_url, a.image_platform_provenance, li.content_sha256, a.image_policy,
+    s.image_policy AS source_image_policy
+    FROM media_articles a JOIN media_sources s ON s.source_key=a.source_key
+    LEFT JOIN media_article_local_images li ON li.article_id=a.id WHERE a.id=?`).bind(id).first();
+}
+
+function alreadySelectedPublisherUrl(row: MetadataArticle, selection: Record<string, unknown> | null): boolean {
+  return Boolean(row.protected_image) && (!selection || !['publisher_upload','independent_upload',
+    'protected_clear','legacy_retained'].includes(String(selection.selection_type)));
+}
+
+function hasReplacementSelection(selection: Record<string, unknown> | null): boolean {
+  return Boolean(selection && ['publisher_upload','independent_upload','protected_clear','legacy_retained']
+    .includes(String(selection.selection_type)));
+}
+
 async function applyManualPublisherImageSelection(db: D1Database, id: number, row: MetadataArticle,
   body: z.infer<typeof MetadataApplyBody>, metadata: PublisherMetadata, eventKey: string,
   requestJson: string, targets: string[],
   replay: () => Promise<{ syndicationChanged: boolean } | null>): Promise<Response> {
+  const previous = await selectedImageAudit(db, id);
+  const beforeSelection = previous ?? await imageSelectionAudit(db, id);
+  if (hasReplacementSelection(beforeSelection) && !body.replace_existing_image) {
+    throw new HttpError(409, 'image_replacement_confirmation_required');
+  }
   if (!metadataImageChange(row.og_image_url, body.expected_proposed_image_url,
-      metadata.image_url, body.replace_existing_image, Boolean(row.protected_image), true)) {
+      metadata.image_url, body.replace_existing_image, alreadySelectedPublisherUrl(row, beforeSelection), true)) {
     return json({ changed: false, reason: 'publisher_image_already_selected' });
   }
   const now = new Date().toISOString();
@@ -2387,19 +2448,27 @@ async function applyManualPublisherImageSelection(db: D1Database, id: number, ro
       confirmed_article_image_and_rights: true, validation: 'retrieved_and_validated' },
     before: { title: row.title, publisher: row.publisher, author: row.author,
       image: row.og_image_url, published_at: row.published_at, display_title: row.display_title },
-    after });
+    after, before_selection: beforeSelection, after_selection: { mode: 'manual_publisher_url',
+      provenance: metadata.image_platform_provenance } });
   const results = await db.batch([
     db.prepare(`UPDATE media_articles SET og_image_url = ?, image_platform_provenance = ?,
       preview_metadata_checked_at = ?, revision = revision + 1, mutation_key = ?, updated_at = ?
-      WHERE id = ? AND revision = ? AND source_key = ? AND image_policy = 'remote_preview'
+      WHERE id = ? AND revision = ? AND source_key = ? AND image_policy = ?
         AND og_image_url IS ? AND EXISTS (SELECT 1 FROM media_sources s
           WHERE s.source_key = media_articles.source_key AND s.retired_at IS NULL
-            AND s.image_policy = 'remote_preview' AND s.name = ? AND s.canonical_domain = ?
+            AND s.image_policy = ? AND s.name = ? AND s.canonical_domain = ?
             AND s.updated_at = ?)
         AND NOT EXISTS (SELECT 1 FROM media_article_events WHERE event_key = ?)
         AND ${admissionOpenSql('media_articles.canonical_url_hash')} AND ${publisherAdmissionSql(targets)}`)
       .bind(metadata.image_url, metadata.image_platform_provenance ?? null, now, eventKey, now,
-        id, row.revision, row.source_key, row.og_image_url, row.name, row.canonical_domain, row.updated_at, eventKey),
+        id, row.revision, row.source_key, row.article_image_policy, row.og_image_url,
+        row.image_policy, row.name, row.canonical_domain, row.updated_at, eventKey),
+    db.prepare(`DELETE FROM media_article_image_selections WHERE article_id = ?
+      AND EXISTS (SELECT 1 FROM media_articles WHERE id = ? AND mutation_key = ? AND revision = ?) `)
+      .bind(id, id, eventKey, row.revision + 1),
+    db.prepare(`DELETE FROM media_article_local_images WHERE article_id = ?
+      AND EXISTS (SELECT 1 FROM media_articles WHERE id = ? AND mutation_key = ? AND revision = ?)`)
+      .bind(id, id, eventKey, row.revision + 1),
     db.prepare(`INSERT INTO media_article_events (article_id, event_key, event_type, actor_type,
       from_status, to_status, revision, created_at, metadata_json)
       SELECT id, ?, 'edited', 'admin', status, status, revision, ?, ? FROM media_articles
@@ -2424,17 +2493,24 @@ async function applyManualPublisherImageState(db: D1Database, id: number, row: M
   body: z.infer<typeof MetadataApplyBody>, eventKey: string, requestJson: string,
   replay: () => Promise<{ syndicationChanged: boolean } | null>): Promise<Response> {
   const restore = body.restore_automatic_selection;
-  if (row.source_key === 'the-guardian' || row.image_policy !== 'remote_preview' ||
-      row.article_image_policy !== 'remote_preview') {
+  const policyAllowsRestore = (row.image_policy === 'remote_preview' && row.article_image_policy === 'remote_preview') ||
+    (row.image_policy === 'local_copy_permitted' && row.article_image_policy === 'local_copy_permitted');
+  if (row.source_key === 'the-guardian' && !row.protected_image) {
     throw new HttpError(409, 'manual_remote_image_not_permitted');
   }
   if (restore && !row.protected_image) {
     return json({ changed: false, reason: 'automatic_selection_already_restored' });
   }
-  if (!restore && !row.og_image_url && row.protected_image) {
+  const currentImageSelection = await db.prepare(`SELECT selection_type
+    FROM media_article_image_selections WHERE article_id = ?`).bind(id)
+    .first<{ selection_type: string }>();
+  if (!restore && !row.og_image_url && row.protected_image &&
+      currentImageSelection?.selection_type !== 'publisher_upload' &&
+      currentImageSelection?.selection_type !== 'independent_upload') {
     return json({ changed: false, reason: 'publisher_image_already_clear' });
   }
   const now = new Date().toISOString();
+  const previous = await imageSelectionAudit(db, id);
   const afterImage = null;
   const acquisition = restore ? 'automatic_selection_restored' : 'protected_clear';
   const audit = JSON.stringify({ field: 'publisher_image', request: requestJson,
@@ -2442,7 +2518,8 @@ async function applyManualPublisherImageState(db: D1Database, id: number, row: M
     before: { title: row.title, publisher: row.publisher, author: row.author,
       image: row.og_image_url, published_at: row.published_at, display_title: row.display_title },
     after: { title: row.title, publisher: row.publisher, author: row.author,
-      image: afterImage, published_at: row.published_at, display_title: row.display_title } });
+      image: afterImage, published_at: row.published_at, display_title: row.display_title },
+    before_selection: previous, after_selection: { mode: acquisition } });
   const workGuard = restore ? `AND NOT EXISTS (SELECT 1 FROM media_article_metadata_work w
     WHERE w.article_id = media_articles.id AND (w.lease_token IS NOT NULL OR w.reconcile_pending = 1))` : '';
   const statements = [
@@ -2451,12 +2528,12 @@ async function applyManualPublisherImageState(db: D1Database, id: number, row: M
       WHERE id = ? AND revision = ? AND source_key = ? AND image_policy = ?
         AND og_image_url IS ? AND ${admissionOpenSql('media_articles.canonical_url_hash')}
         AND EXISTS (SELECT 1 FROM media_sources s WHERE s.source_key = media_articles.source_key
-          AND s.retired_at IS NULL AND s.image_policy = 'remote_preview' AND s.name = ?
+          AND s.retired_at IS NULL AND s.image_policy = ? AND s.name = ?
           AND s.canonical_domain = ? AND s.updated_at = ?)
         AND NOT EXISTS (SELECT 1 FROM media_article_events WHERE event_key = ?)
         AND ${publisherAdmissionSql([row.canonical_url, row.original_url])} ${workGuard}`)
       .bind(eventKey, now, id, row.revision, row.source_key, row.article_image_policy, row.og_image_url,
-        row.name, row.canonical_domain, row.updated_at, eventKey),
+        row.image_policy, row.name, row.canonical_domain, row.updated_at, eventKey),
     db.prepare(`INSERT INTO media_article_events (article_id, event_key, event_type, actor_type,
       from_status, to_status, revision, created_at, metadata_json)
       SELECT id, ?, 'edited', 'admin', status, status, revision, ?, ? FROM media_articles
@@ -2465,6 +2542,26 @@ async function applyManualPublisherImageState(db: D1Database, id: number, row: M
       .bind(eventKey, now, audit, id, eventKey, row.revision + 1, eventKey),
   ];
   if (restore) {
+    statements.push(db.prepare(`DELETE FROM media_article_image_selections WHERE article_id = ?
+      AND EXISTS (SELECT 1 FROM media_articles WHERE id = ? AND mutation_key = ? AND revision = ?)`)
+      .bind(id, id, eventKey, row.revision + 1));
+    statements.push(db.prepare(`DELETE FROM media_article_local_images WHERE article_id = ?
+      AND EXISTS (SELECT 1 FROM media_articles WHERE id = ? AND mutation_key = ? AND revision = ?)`)
+      .bind(id, id, eventKey, row.revision + 1));
+  } else {
+    statements.push(db.prepare(`INSERT INTO media_article_image_selections
+      (article_id, selection_type, object_key, source_image_url, content_sha256, content_type,
+       byte_size, rights_json, provenance_json, selected_at, updated_at)
+      SELECT id, 'protected_clear', NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?
+      FROM media_articles WHERE id = ? AND mutation_key = ? AND revision = ?
+      ON CONFLICT(article_id) DO UPDATE SET selection_type = excluded.selection_type,
+        object_key = NULL, source_image_url = NULL, content_sha256 = NULL, content_type = NULL,
+        byte_size = NULL, rights_json = NULL, provenance_json = excluded.provenance_json,
+        selected_at = excluded.selected_at, updated_at = excluded.updated_at`)
+      .bind(JSON.stringify({ acquisition: 'protected_clear', article: row.canonical_url,
+        confirmed_article_image_and_rights: true }), now, now, id, eventKey, row.revision + 1));
+  }
+  if (restore && policyAllowsRestore && row.source_key !== 'the-guardian') {
     statements.push(db.prepare(`INSERT INTO media_article_metadata_work
       (article_id, status, attempts, next_at, normalise_new_title, repair_scope, image_diagnostic_json,
         image_diagnostic_checked_at)
@@ -2508,6 +2605,10 @@ async function previewMetadata(request: Request, db: D1Database, id: number): Pr
   const input = MetadataPreviewBody.safeParse(request.body ? await readJson(request) : {});
   if (!input.success) throw new HttpError(400, 'invalid_metadata_preview_body');
   const row = await articleForMetadata(db, id);
+  if (input.data.operator_image_identity && input.data.expected_revision === undefined) throw new HttpError(400, 'metadata_revision_required');
+  if (input.data.operator_image_identity && input.data.expected_revision !== row.revision) {
+    throw new HttpError(409, 'article_revision_changed');
+  }
   const hold = await articleAdmission(db, id);
   if (hold && (row.status === 'pending' || input.data.operator_image_identity)) return json({ article: { id, status: row.status, revision: row.revision },
     admission_hold: hold, changes: {}, has_useful_change: false });
@@ -2515,6 +2616,13 @@ async function previewMetadata(request: Request, db: D1Database, id: number): Pr
   if (input.data.operator_image_identity) {
     try { candidate = await operatorImageIdentityMetadata(db, row, input.data.operator_image_identity, []); }
     catch (error) { return operatorImagePreviewFailure(db, row, error, input.data.operator_image_identity.publisher_image_url); }
+    const current = await db.prepare(`SELECT a.revision, s.updated_at AS source_updated_at, s.retired_at
+      FROM media_articles a JOIN media_sources s ON s.source_key=a.source_key WHERE a.id=?`)
+      .bind(id).first<{ revision: number; source_updated_at: string; retired_at: string | null }>();
+    if (current?.revision !== row.revision || current.source_updated_at !== row.updated_at || current.retired_at) {
+      throw new HttpError(409, 'article_revision_changed');
+    }
+    if (await articleAdmission(db, id)) throw new HttpError(409, 'publisher_admission_held');
     if (input.data.render_image) {
       if (!candidate.previewBytes || !candidate.previewContentType) {
         return json({ error: 'manual_remote_image_preview_not_available' }, 409);
@@ -2533,15 +2641,21 @@ async function previewMetadata(request: Request, db: D1Database, id: number): Pr
     ? { metadata: candidate.metadata, changes: {} }
     : await metadataProposals(db, row, []);
   const { metadata } = resolved;
-  const sameUnprotectedImage = Boolean(input.data.operator_image_identity && !row.protected_image &&
-    row.og_image_url !== null && metadata.image_url === row.og_image_url);
+  const selectionBefore = input.data.operator_image_identity ? await imageSelectionAudit(db, id) : null;
+  const replacementMode = hasReplacementSelection(selectionBefore);
+  const sameUrl = row.og_image_url !== null && metadata.image_url === row.og_image_url;
+  const sameUrlChange = Boolean(input.data.operator_image_identity && sameUrl &&
+    !alreadySelectedPublisherUrl(row, selectionBefore));
   const image = input.data.operator_image_identity
-    ? sameUnprotectedImage ? { current: row.og_image_url, proposed: metadata.image_url! }
+    ? sameUrlChange ? { current: row.og_image_url, proposed: metadata.image_url! }
       : proposal(row.og_image_url, metadata.image_url)
     : null;
   const changes = image ? { image: { ...image, expected_proposed_image_url: image.proposed,
-    replacement_required: row.og_image_url !== null && row.og_image_url !== image.proposed,
-    confirm_protection: sameUnprotectedImage } } : resolved.changes;
+    replacement_required: replacementMode || row.og_image_url !== null && row.og_image_url !== image.proposed,
+    confirm_protection: sameUrlChange && !replacementMode,
+    selection_mode_change: replacementMode,
+    current_selection_mode: selectionBefore?.selection_type ?? 'unselected',
+    retained_copy_required_after_save: row.article_image_policy === 'local_copy_permitted' } } : resolved.changes;
   const observedHold = admissionDetails(await loadAdmission(db, row.canonical_url_hash));
   const hasUsefulChange = Object.values(changes).some(Boolean);
   return json({ article: { id, title: row.title, publisher: row.publisher,
@@ -2553,7 +2667,8 @@ async function previewMetadata(request: Request, db: D1Database, id: number): Pr
       metadata.published_at_error ? null : 'metadata_complete_or_unchanged' });
 }
 
-async function applyMetadata(request: Request, db: D1Database, id: number): Promise<Response> {
+async function applyMetadata(request: Request, env: MediaAdminEnv, id: number): Promise<Response> {
+  const db = env.MEDIA_DB;
   const requestKey = requireIdempotencyKey(request);
   const parsed = MetadataApplyBody.safeParse(await readJson(request));
   if (!parsed.success) throw new HttpError(400, 'invalid_metadata_apply_body');
@@ -2605,7 +2720,8 @@ async function applyMetadata(request: Request, db: D1Database, id: number): Prom
   };
   const replayed = await replay();
   if (replayed) return complete(replayed.syndicationChanged);
-  if (body.expected_revision !== undefined && body.expected_revision !== row.revision) {
+  if ((imageAction && body.expected_revision === undefined) ||
+      (body.expected_revision !== undefined && body.expected_revision !== row.revision)) {
     throw new HttpError(409, 'article_revision_changed');
   }
   if (row.og_image_url !== body.expected_current_image_url) {
@@ -2632,7 +2748,8 @@ async function applyMetadata(request: Request, db: D1Database, id: number): Prom
     try { operatorResult = await operatorImageIdentityMetadata(db, row, body.operator_image_identity, targets); }
     catch (error) { return operatorImagePreviewFailure(db, row, error, body.operator_image_identity.publisher_image_url); }
   }
-  if (operatorResult && row.image_policy === 'remote_preview' && row.article_image_policy === 'remote_preview') {
+  if (operatorResult && ((row.image_policy === 'remote_preview' && row.article_image_policy === 'remote_preview') ||
+      (row.image_policy === 'local_copy_permitted' && row.article_image_policy === 'local_copy_permitted'))) {
     return applyManualPublisherImageSelection(db, id, row, body, operatorResult.metadata, eventKey, input,
       targets, replay);
   }
@@ -2849,44 +2966,7 @@ async function uploadLocalImage(request: Request, env: MediaAdminEnv, id: number
     }
     return articleDetail(env.MEDIA_DB, id);
   }
-  const article = await env.MEDIA_DB.prepare(`SELECT a.revision, a.og_image_url, a.image_platform_provenance, a.source_key,
-      a.canonical_url, a.original_url, s.canonical_domain,
-      a.image_policy AS article_image_policy, s.image_policy AS source_image_policy
-    FROM media_articles a JOIN media_sources s ON s.source_key = a.source_key AND s.retired_at IS NULL
-    WHERE a.id = ?`).bind(id).first<{
-      revision: number; og_image_url: string | null; image_platform_provenance: string | null;
-      source_key: string; canonical_domain: string; canonical_url: string; original_url: string;
-      article_image_policy: string; source_image_policy: string;
-    }>();
-  if (!article) throw new HttpError(404, 'article_not_found');
-  if (article.revision !== revision) throw new HttpError(409, 'article_revision_changed');
-  if (!localCopyPermissionsMatch(article)) throw new HttpError(409, 'local_copy_not_permitted');
-  if (!article.og_image_url) throw new HttpError(409, 'local_copy_image_identity_missing');
-  await requirePublisherDomainAllowed(env.MEDIA_DB, article.canonical_url);
-  await requirePublisherDomainAllowed(env.MEDIA_DB, article.original_url);
-  await localCopyPublisherImageUrl(env.MEDIA_DB, article, article.og_image_url);
-  try {
-    await storeLocalImage(env.MEDIA_DB, env.MEDIA_IMAGES, {
-      articleId: id, articleRevision: revision, sourceImageUrl: article.og_image_url,
-      articleImagePolicy: article.article_image_policy,
-      sourceImagePolicy: article.source_image_policy, image,
-      acquisitionMethod: 'admin_upload', requestKey,
-    });
-  } catch (error) {
-    const raced = await env.MEDIA_DB.prepare(`SELECT article_id, operation,
-        article_revision, content_sha256 FROM media_article_local_image_operations
-      WHERE request_key = ?`).bind(requestKey).first<{
-        article_id: number; operation: string; article_revision: number;
-        content_sha256: string | null;
-      }>();
-    if (!raced || raced.article_id !== id || raced.operation !== 'upload' ||
-        raced.article_revision !== revision || raced.content_sha256 !== image.contentSha256) {
-      if (raced) throw new HttpError(409, 'idempotency_key_conflict');
-      localImageFailure(error);
-    }
-  }
-  await reconcileHomepageLatestSix(env.MEDIA_DB);
-  return articleDetail(env.MEDIA_DB, id);
+  throw new HttpError(409, 'use_article_image_editor');
 }
 
 async function removeLocalImage(request: Request, env: MediaAdminEnv, id: number): Promise<Response> {
@@ -2902,60 +2982,230 @@ async function removeLocalImage(request: Request, env: MediaAdminEnv, id: number
     }
     return articleDetail(env.MEDIA_DB, id);
   }
-  const current = await env.MEDIA_DB.prepare(`SELECT a.revision, li.object_key
-    FROM media_articles a LEFT JOIN media_article_local_images li ON li.article_id = a.id
-    WHERE a.id = ?`).bind(id).first<{ revision: number; object_key: string | null }>();
-  if (!current) throw new HttpError(404, 'article_not_found');
-  if (current.revision !== revision) throw new HttpError(409, 'article_revision_changed');
-  const now = new Date().toISOString();
-  let batchError: unknown = null;
-  try {
-    await env.MEDIA_DB.batch([
-      env.MEDIA_DB.prepare(`INSERT INTO media_article_local_image_operations
-          (request_key, article_id, operation, article_revision, created_at)
-        SELECT ?, id, 'remove', revision, ? FROM media_articles
-        WHERE id = ? AND revision = ?`).bind(requestKey, now, id, revision),
-      env.MEDIA_DB.prepare(`DELETE FROM media_article_local_images WHERE article_id = ?
-        AND EXISTS (SELECT 1 FROM media_article_local_image_operations
-          WHERE request_key = ? AND article_id = ? AND operation = 'remove'
-            AND article_revision = ?)`).bind(id, requestKey, id, revision),
-      env.MEDIA_DB.prepare(`UPDATE media_articles SET revision = revision + 1, updated_at = ?
-        WHERE id = ? AND revision = ? AND ? IS NOT NULL
-          AND EXISTS (SELECT 1 FROM media_article_local_image_operations
-            WHERE request_key = ? AND article_id = ? AND operation = 'remove'
-              AND article_revision = ?)`)
-        .bind(now, id, revision, current.object_key, requestKey, id, revision),
-    ]);
-  } catch (error) { batchError = error; }
-  const recorded = await env.MEDIA_DB.prepare(`SELECT article_id, operation, article_revision
-    FROM media_article_local_image_operations WHERE request_key = ?`).bind(requestKey)
-    .first<{ article_id: number; operation: string; article_revision: number }>();
-  if (!recorded) {
-    if (batchError) throw batchError;
-    throw new HttpError(409, 'article_revision_changed');
-  }
-  if (recorded.article_id !== id || recorded.operation !== 'remove' ||
-      recorded.article_revision !== revision) throw new HttpError(409, 'idempotency_key_conflict');
-  await reconcileHomepageLatestSix(env.MEDIA_DB);
-  if (current.object_key) {
-    try { await env.MEDIA_IMAGES.delete(current.object_key); }
-    catch { /* authoritative D1 removal makes an R2 orphan unreachable */ }
-  }
-  return articleDetail(env.MEDIA_DB, id);
+  throw new HttpError(409, 'use_article_image_editor');
 }
 
-async function adminImage(env: MediaAdminEnv, id: number): Promise<Response> {
+async function uploadArticleImageSelection(request: Request, env: MediaAdminEnv,
+  id: number): Promise<Response> {
+  const db = env.MEDIA_DB;
+  const requestKey = requireIdempotencyKey(request);
+  const revision = requiredArticleRevision(request);
+  const rawSelection = request.headers.get('X-Media-Image-Selection') ?? '';
+  if (!rawSelection || rawSelection.length > 4096) throw new HttpError(400, 'invalid_image_selection_metadata');
+  let decoded: unknown;
+  try { decoded = JSON.parse(rawSelection); }
+  catch { throw new HttpError(400, 'invalid_image_selection_metadata'); }
+  const parsed = ImageSelectionUpload.safeParse(decoded);
+  if (!parsed.success) throw new HttpError(400, parsed.error.issues.some(issue => issue.message === 'independent_image_credit_decision_required')
+    ? 'independent_image_credit_decision_required' : 'invalid_image_selection_metadata');
+  let bytes: Uint8Array;
+  try { bytes = await readBoundedImageResponse(request); }
+  catch (error) { return localImageFailure(error); }
+  let image;
+  try { image = await validateLocalImageBytes(bytes, request.headers.get('Content-Type')); }
+  catch (error) { return localImageFailure(error); }
+
+  const requestBody = { ...parsed.data, content_sha256: image.contentSha256 };
+  const requestJson = JSON.stringify(requestBody);
+  const eventKey = `admin:image-selection:${requestKey}`;
+  const replay = await db.prepare(`SELECT article_id, metadata_json FROM media_article_events
+    WHERE event_key = ?`).bind(eventKey).first<{ article_id: number; metadata_json: string }>();
+  if (replay) {
+    let audit: Record<string, unknown>;
+    try { audit = JSON.parse(replay.metadata_json) as Record<string, unknown>; }
+    catch { throw new HttpError(409, 'idempotency_key_conflict'); }
+    if (replay.article_id !== id || audit.field !== 'article_image_selection' ||
+        audit.request !== requestJson || audit.expected_revision !== revision) {
+      throw new HttpError(409, 'idempotency_key_conflict');
+    }
+    return articleDetail(db, id);
+  }
+
+  const article = await db.prepare(`SELECT a.revision, a.canonical_url, a.original_url,
+      a.source_key, a.image_policy AS article_image_policy,
+      a.og_image_url, a.image_platform_provenance, s.name AS source_name, s.canonical_domain,
+      s.image_policy AS source_image_policy, s.updated_at AS source_updated_at,
+      s.retired_at
+    FROM media_articles a JOIN media_sources s ON s.source_key = a.source_key
+    WHERE a.id = ?`).bind(id).first<{
+      revision: number; canonical_url: string; original_url: string; source_key: string;
+      article_image_policy: string; og_image_url: string | null; image_platform_provenance: string | null; source_name: string;
+      canonical_domain: string; source_image_policy: string; source_updated_at: string;
+      retired_at: string | null;
+    }>();
+  if (!article || article.retired_at) throw new HttpError(404, 'article_not_found');
+  if (article.revision !== revision) throw new HttpError(409, 'article_revision_changed');
+  if (article.source_key === 'the-guardian') throw new HttpError(409, 'manual_image_not_permitted');
+  const hold = await articleAdmission(db, id);
+  if (hold) throw new HttpError(409, 'publisher_admission_held');
+  await requirePublisherDomainAllowed(db, article.canonical_url);
+  await requirePublisherDomainAllowed(db, article.original_url);
+
+  const selection = parsed.data;
+  let sourceImageUrl: string | null = null;
+  let rightsJson: string | null = null;
+  let provenanceJson: string;
+  if (selection.selection_type === 'publisher_upload') {
+    if (article.article_image_policy !== 'local_copy_permitted' ||
+        article.source_image_policy !== 'local_copy_permitted') {
+      throw new HttpError(409, 'local_copy_not_permitted');
+    }
+    if (selection.source_image_url) {
+      sourceImageUrl = operatorSelectedImageUrl(selection.source_image_url);
+      if (!sourceImageUrl) throw new HttpError(400, 'invalid_local_copy_publisher_image_url');
+      const imageHost = new URL(sourceImageUrl).hostname;
+      const articleHost = new URL(article.canonical_url).hostname;
+      if ([articleHost, `www.${articleHost}`].includes(imageHost) &&
+          canonicalizeUrl(sourceImageUrl, article.canonical_domain) === article.canonical_url) {
+        throw new HttpError(400, 'publisher_image_is_article_url');
+      }
+      for (const target of imageDomainCheckTargets(sourceImageUrl)) {
+        await requirePublisherDomainAllowed(db, target);
+      }
+    }
+    provenanceJson = JSON.stringify({ acquisition: 'publisher_upload', article: article.canonical_url,
+      publisher: article.canonical_domain, source_key: article.source_key, article_host: new URL(article.canonical_url).hostname,
+      source_image_host: sourceImageUrl ? new URL(sourceImageUrl).hostname : null,
+      source_image_hosts: sourceImageUrl ? imageDomainCheckTargets(sourceImageUrl).map(target => new URL(target).hostname) : [],
+      source_image_url: sourceImageUrl,
+      origin_reference: selection.origin_reference || null, modified: selection.modified,
+      confirmed_article_image_and_rights: true });
+  } else {
+    if (article.article_image_policy === 'blocked' || article.source_image_policy === 'blocked') {
+      throw new HttpError(409, 'image_policy_blocked');
+    }
+    rightsJson = JSON.stringify({ basis: selection.rights_basis, origin_type: selection.origin_type,
+      origin_reference: selection.origin_reference || null,
+      credit_required: selection.credit_required, credit: selection.credit || null,
+      modified: Boolean(selection.modified),
+      permitted_uses: { dashboard: true, public_website: selection.public_website_use === true,
+        social: false, email: false } });
+    if (rightsJson.length > 2048) throw new HttpError(400, 'independent_image_rights_metadata_too_large');
+    provenanceJson = JSON.stringify({ acquisition: 'independent_upload', article: article.canonical_url,
+      publisher: article.canonical_domain, source_key: article.source_key, article_host: new URL(article.canonical_url).hostname,
+      confirmed_independent_image_rights: true });
+  }
+
+  const objectKey = localImageObjectKey(id, image);
+  const previous = await imageSelectionAudit(db, id);
+  if (!await env.MEDIA_IMAGES.head(objectKey)) {
+    await env.MEDIA_IMAGES.put(objectKey, image.bytes, {
+      httpMetadata: { contentType: image.contentType },
+      customMetadata: { content_sha256: image.contentSha256 },
+    });
+  }
+  const now = new Date().toISOString();
+  const imagePolicyGuard = selection.selection_type === 'publisher_upload'
+    ? `media_articles.image_policy = 'local_copy_permitted' AND s.image_policy = 'local_copy_permitted'`
+    : `media_articles.image_policy != 'blocked' AND s.image_policy != 'blocked'`;
+  let results: D1Result[];
+  try {
+    results = await db.batch([
+      db.prepare(`UPDATE media_articles SET revision = revision + 1, mutation_key = ?, updated_at = ?
+        WHERE id = ? AND revision = ? AND ${admissionOpenSql('media_articles.canonical_url_hash')}
+          AND EXISTS (SELECT 1 FROM media_sources s WHERE s.source_key = media_articles.source_key
+            AND s.retired_at IS NULL AND s.name = ? AND s.canonical_domain = ?
+            AND s.updated_at = ? AND ${imagePolicyGuard})
+          AND ${publisherAdmissionSql([article.canonical_url, article.original_url, ...(sourceImageUrl ? imageDomainCheckTargets(sourceImageUrl) : [])])}
+          AND NOT EXISTS (SELECT 1 FROM media_article_events WHERE event_key = ?)`)
+        .bind(eventKey, now, id, revision, article.source_name, article.canonical_domain,
+          article.source_updated_at, eventKey),
+      db.prepare(`INSERT INTO media_article_image_selections
+        (article_id, selection_type, object_key, source_image_url, content_sha256,
+         content_type, byte_size, rights_json, provenance_json, selected_at, updated_at)
+        SELECT id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM media_articles
+        WHERE id = ? AND mutation_key = ? AND revision = ?
+        ON CONFLICT(article_id) DO UPDATE SET selection_type = excluded.selection_type, identity_valid=1,
+          object_key = excluded.object_key, source_image_url = excluded.source_image_url,
+          content_sha256 = excluded.content_sha256, content_type = excluded.content_type,
+          byte_size = excluded.byte_size, rights_json = excluded.rights_json,
+          provenance_json = excluded.provenance_json, selected_at = excluded.selected_at,
+          updated_at = excluded.updated_at`)
+        .bind(selection.selection_type, objectKey, sourceImageUrl, image.contentSha256,
+          image.contentType, image.bytes.byteLength, rightsJson, provenanceJson, now, now,
+          id, eventKey, revision + 1),
+      db.prepare(`INSERT INTO media_article_events
+        (article_id, event_key, event_type, actor_type, from_status, to_status, revision,
+         created_at, metadata_json)
+        SELECT id, ?, 'edited', 'admin', status, status, revision, ?, ? FROM media_articles
+        WHERE id = ? AND mutation_key = ? AND revision = ?
+          AND NOT EXISTS (SELECT 1 FROM media_article_events WHERE event_key = ?)`)
+        .bind(eventKey, now, JSON.stringify({ field: 'article_image_selection', request: requestJson,
+          expected_revision: revision, before_selection: previous, after_selection: { mode: selection.selection_type,
+            content_sha256: image.contentSha256, rights: rightsJson, provenance: provenanceJson } }), id, eventKey, revision + 1, eventKey),
+      reconcileHomepageLatestSixStatement(db),
+    ]);
+  } catch (error) {
+    throw error;
+  }
+  if (!results[0]?.meta.changes) {
+    const raced = await db.prepare(`SELECT article_id, metadata_json FROM media_article_events
+      WHERE event_key = ?`).bind(eventKey).first<{ article_id: number; metadata_json: string }>();
+    if (raced) {
+      let audit: Record<string, unknown>;
+      try { audit = JSON.parse(raced.metadata_json) as Record<string, unknown>; }
+      catch { throw new HttpError(409, 'idempotency_key_conflict'); }
+      if (raced.article_id === id && audit.field === 'article_image_selection' &&
+          audit.request === requestJson && audit.expected_revision === revision) return articleDetail(db, id);
+      throw new HttpError(409, 'idempotency_key_conflict');
+    }
+    throw new HttpError(409, 'article_revision_changed');
+  }
+  return articleDetail(db, id);
+}
+
+function adminImageVersion(revision: unknown, updatedAt: unknown): string {
+  return `selection-v2-${revision}-${updatedAt}`;
+}
+
+async function adminImage(request: Request, env: MediaAdminEnv, id: number, context?: ExecutionContext): Promise<Response> {
   const row = await env.MEDIA_DB.prepare(`SELECT a.source_key, a.canonical_url, a.og_image_url, a.image_platform_provenance,
+      a.revision, a.updated_at, s.updated_at AS source_updated_at,
       a.image_policy AS article_image_policy, s.image_policy AS source_image_policy,
-      s.canonical_domain, li.object_key, li.source_image_url, li.content_type,
-      li.byte_size FROM media_articles a JOIN media_sources s
+      s.canonical_domain, s.retired_at, ${admissionOpenSql('a.canonical_url_hash')} AS admission_open,
+      EXISTS(SELECT 1 FROM media_dashboard_image_eligible_articles ready WHERE ready.article_id=a.id) AS dashboard_image_eligible,
+      li.object_key, li.source_image_url, li.content_type, li.byte_size,
+      selected.selection_type AS selected_image_type, selected.object_key AS selected_image_object_key,
+      selected.content_type AS selected_image_content_type, selected.byte_size AS selected_image_byte_size,
+      selected.rights_json AS selected_image_rights_json
+      FROM media_articles a JOIN media_sources s
       ON s.source_key = a.source_key LEFT JOIN media_article_local_images li
-      ON li.article_id = a.id WHERE a.id = ?`).bind(id).first<{
+      ON li.article_id = a.id LEFT JOIN media_article_current_image_selections selected
+      ON selected.article_id = a.id WHERE a.id = ?`).bind(id).first<{
         source_key: string; canonical_url: string; og_image_url: string | null; article_image_policy: string; image_platform_provenance: string | null;
+        revision: number; updated_at: string; source_updated_at: string;
         source_image_policy: string; canonical_domain: string; object_key: string | null;
         source_image_url: string | null; content_type: string | null; byte_size: number | null;
+        retired_at: string | null; admission_open: number; dashboard_image_eligible: number;
+        selected_image_type: 'publisher_upload' | 'independent_upload' | 'protected_clear' | 'identity_invalidated' | 'domain_blocked' | null;
+        selected_image_object_key: string | null; selected_image_content_type: string | null;
+        selected_image_byte_size: number | null; selected_image_rights_json: string | null;
       }>();
   if (!row) throw new HttpError(404, 'image_not_found');
+  if (row.retired_at || !row.admission_open || !row.dashboard_image_eligible) throw new HttpError(404, 'image_not_found');
+  const requestedVersion = new URL(request.url).searchParams.get('v');
+  const version = adminImageVersion(row.revision, row.updated_at);
+  if (requestedVersion !== null && requestedVersion !== version) throw new HttpError(409, 'stale_image_version');
+  if (row.selected_image_type) {
+    if (row.selected_image_type === 'protected_clear' || row.selected_image_type === 'identity_invalidated' || !row.selected_image_object_key ||
+        !row.selected_image_content_type || row.retired_at || !row.admission_open ||
+        (row.selected_image_type === 'publisher_upload' &&
+          (row.article_image_policy !== 'local_copy_permitted' ||
+            row.source_image_policy !== 'local_copy_permitted')) ||
+        (row.selected_image_type === 'independent_upload' &&
+          (row.article_image_policy === 'blocked' || row.source_image_policy === 'blocked'))) {
+      throw new HttpError(404, 'image_not_found');
+    }
+    if (!row.dashboard_image_eligible) throw new HttpError(404, 'image_not_found');
+    const object = await env.MEDIA_IMAGES.get(row.selected_image_object_key);
+    if (!object) throw new HttpError(404, 'image_not_found');
+    return new Response(object.body, { headers: {
+      'Content-Type': row.selected_image_content_type,
+      'Content-Length': String(row.selected_image_byte_size ?? object.size),
+      'Cache-Control': 'no-store',
+      'Content-Security-Policy': "default-src 'none'", 'X-Content-Type-Options': 'nosniff',
+    } });
+  }
   if (row.article_image_policy === 'local_copy_permitted' &&
       row.source_image_policy === 'local_copy_permitted') {
     if (!row.object_key || row.source_image_url !== row.og_image_url || !row.content_type) {
@@ -2980,15 +3230,44 @@ async function adminImage(env: MediaAdminEnv, id: number): Promise<Response> {
     const assetResponse = await env.ASSETS.fetch(assetRequest);
     if (!assetResponse.ok) throw new HttpError(404, 'image_not_found');
     const headers = new Headers(assetResponse.headers);
-    headers.set('Cache-Control', 'private, max-age=300');
+    headers.set('Cache-Control', 'no-store');
     headers.set('Content-Security-Policy', "default-src 'none'");
     headers.set('X-Content-Type-Options', 'nosniff');
     return new Response(assetResponse.body, { status: 200, headers });
   }
-  const { bytes, contentType } = await readRemotePreviewImage(imageUrl, row,
-    url => requirePublisherDomainAllowed(env.MEDIA_DB, url));
-  return new Response(bytes, { headers: { 'Content-Type': contentType, 'Cache-Control': 'private, max-age=300',
-    'Content-Security-Policy': "default-src 'none'", 'X-Content-Type-Options': 'nosniff' } });
+  // Only Media may reuse remote bytes, after current D1 eligibility and the
+  // stored source/asset validation have been evaluated. Cache checked origin
+  // hosts as well, so a later block of a redirect or embedded origin revokes it.
+  for (const target of imageDomainCheckTargets(imageUrl)) await requirePublisherDomainAllowed(env.MEDIA_DB, target);
+  const cacheUrl = new URL(request.url);
+  cacheUrl.search = '';
+  cacheUrl.searchParams.set('authority', await sha256(JSON.stringify([version, row.source_updated_at,
+    row.source_key, row.canonical_url, imageUrl, row.image_platform_provenance])));
+  const cacheKey = new Request(cacheUrl, { method: 'GET' });
+  let cached: Response | undefined;
+  try { cached = await caches.default.match(cacheKey); } catch { /* Cache is optional. */ }
+  const cachedHosts = cached?.headers.get('X-Media-Image-Origins')?.split(',');
+  if (cached && cachedHosts?.[0] === new URL(imageUrl).hostname) {
+    if ((await blockedPublisherHosts(env.MEDIA_DB, cachedHosts)).size) throw new HttpError(404, 'image_not_found');
+    const headers = new Headers(cached.headers);
+    headers.delete('X-Media-Image-Origins');
+    headers.set('Cache-Control', 'no-store');
+    return new Response(cached.body, { status: cached.status, headers });
+  }
+  const { bytes, contentType, hosts } = await readRemotePreviewImage(imageUrl, row,
+    url => requirePublisherDomainAllowed(env.MEDIA_DB, url),
+    isOperatorSelectedImage(row));
+  const headers = new Headers({ 'Content-Type': contentType, 'Cache-Control': 'no-store',
+    'Content-Security-Policy': "default-src 'none'", 'X-Content-Type-Options': 'nosniff' });
+  const response = new Response(bytes, { headers });
+  const cacheHeaders = new Headers(headers);
+  cacheHeaders.set('Cache-Control', 'public, max-age=86400');
+  cacheHeaders.set('X-Media-Image-Origins', hosts.join(','));
+  try {
+    const put = caches.default.put(cacheKey, new Response(response.clone().body, { headers: cacheHeaders })).catch(() => undefined);
+    if (context) context.waitUntil(put); else await put;
+  } catch { /* Cache is optional. */ }
+  return response;
 }
 
 function sourceCanEnable(source: SourceRow,
@@ -3236,7 +3515,7 @@ async function addAuthorRule(request: Request, db: D1Database): Promise<Response
 }
 
 export async function handleEditorialDashboard(request: Request, env: MediaAdminEnv,
-  url: URL): Promise<Response | null> {
+  url: URL, context?: ExecutionContext): Promise<Response | null> {
   if (url.pathname === '/admin/articles/selectors') {
     if (request.method !== 'GET') return json({ error: 'method_not_allowed' }, 405);
     return listSelectors(env.MEDIA_DB);
@@ -3347,7 +3626,7 @@ export async function handleEditorialDashboard(request: Request, env: MediaAdmin
   const imageMatch = /^\/admin\/articles\/([1-9]\d*)\/image$/.exec(url.pathname);
   if (imageMatch) {
     if (request.method !== 'GET') return json({ error: 'method_not_allowed' }, 405);
-    return adminImage(env, Number(imageMatch[1]));
+    return adminImage(request, env, Number(imageMatch[1]), context);
   }
   const localImageMatch = /^\/admin\/articles\/([1-9]\d*)\/local-image$/.exec(url.pathname);
   if (localImageMatch) {
@@ -3355,6 +3634,11 @@ export async function handleEditorialDashboard(request: Request, env: MediaAdmin
     if (request.method === 'PUT') return uploadLocalImage(request, env, id);
     if (request.method === 'DELETE') return removeLocalImage(request, env, id);
     return json({ error: 'method_not_allowed' }, 405);
+  }
+  const imageSelectionUploadMatch = /^\/admin\/articles\/([1-9]\d*)\/image-selection\/upload$/.exec(url.pathname);
+  if (imageSelectionUploadMatch) {
+    if (request.method !== 'PUT') return json({ error: 'method_not_allowed' }, 405);
+    return uploadArticleImageSelection(request, env, Number(imageSelectionUploadMatch[1]));
   }
   if (url.pathname === '/admin/articles/metadata-repair') {
     const queue = request.method === 'PUT';
@@ -3372,7 +3656,7 @@ export async function handleEditorialDashboard(request: Request, env: MediaAdmin
   if (metadataMatch) {
     const id = Number(metadataMatch[1]);
     if (metadataMatch[2] === 'preview' && request.method === 'POST') return previewMetadata(request, env.MEDIA_DB, id);
-    if (metadataMatch[2] === 'apply' && request.method === 'PUT') return applyMetadata(request, env.MEDIA_DB, id);
+    if (metadataMatch[2] === 'apply' && request.method === 'PUT') return applyMetadata(request, env, id);
     return json({ error: 'method_not_allowed' }, 405);
   }
   return null;

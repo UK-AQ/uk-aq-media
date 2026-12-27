@@ -295,7 +295,6 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
       canonical_url_hash: hash, publisher: source.name, title: verifiedHeadline, author: metadata.author,
       published_at: evidence.date ?? row.published_at, categories: listing?.categories ??
         JSON.parse(row.categories_json) as string[], title_context: null, preview_url: metadata.image_url,
-      image_platform_provenance: metadata.image_platform_provenance,
       display_title: null, display_title_origin: null, preview_metadata_checked_at: metadata.checked_at,
       publisher_resolved_urls: targets };
     const rules: AuthorRule[] | null = manual ? [] : gdelt
@@ -352,12 +351,12 @@ export async function recheckPublisherAdmission(db: D1Database, hash: string,
         display_title = ?, display_title_origin = CASE WHEN ? THEN NULL ELSE display_title_origin END,
         preview_metadata_checked_at = CASE WHEN og_image_url IS NULL AND ? IS NOT NULL THEN ?
           ELSE preview_metadata_checked_at END,
-        image_platform_provenance = CASE WHEN og_image_url IS NULL AND ? IS NOT NULL THEN ?
+        image_platform_provenance = CASE WHEN og_image_url IS NULL AND ? IS NOT NULL THEN NULL
           ELSE image_platform_provenance END,
         og_image_url = ?, revision = revision + 1, mutation_key = ?, updated_at = ?
         WHERE id = ? AND ${released}`).bind(edits.title, edits.author, edits.published_at,
           edits.display_title, Number(repairDisplayTitle), edits.image,
-          now, edits.image, article.image_platform_provenance ?? null, edits.image, mutation, now, existing.id, hash, token),
+          now, edits.image, edits.image, mutation, now, existing.id, hash, token),
       db.prepare(`INSERT INTO media_article_events
         (event_key, article_id, event_type, actor_type, from_status, to_status, revision, created_at, metadata_json)
         SELECT ?, id, 'edited', 'discovery', status, status, revision, ?, ?

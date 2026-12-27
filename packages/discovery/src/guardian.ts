@@ -1,5 +1,5 @@
 import {
-  canonicalizeUrl, canonicalUrlHash, guardianRemotePreviewUrl, HttpError, publisherHttpsUrl,
+  canonicalizeUrl, canonicalUrlHash, publicImageUrl, HttpError, publisherHttpsUrl,
   type AuthorRule, type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import {
@@ -72,7 +72,7 @@ function permittedGuardianPreviewCandidates(
 ): GuardianPreviewCandidate[] {
   const permitted: GuardianPreviewCandidate[] = [];
   for (const candidate of candidates) {
-    const url = guardianRemotePreviewUrl(candidate.url);
+    const url = publicImageUrl(candidate.url);
     if (!url) continue;
     permitted.push({
       url,

@@ -1,6 +1,6 @@
 import {
   canonicalizeUrl, canonicalUrlHash, isPublicSubstackArticleUrl, isSubstackPublisherDomain,
-  remotePreviewUrl, SourceSchema,
+  fallbackImageUrl, publicImageUrl, SourceSchema,
   type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import {
@@ -212,7 +212,7 @@ async function parseConfiguredPublisherRssFeed(xml: string, source: Source, rout
     review_description: true,
     ...(contentEncodedPreviewScanBytes === null ? {} : { content_encoded_preview: {
       max_scan_bytes: contentEncodedPreviewScanBytes,
-      validate_url: candidate => remotePreviewUrl(candidate, source),
+      validate_url: candidate => fallbackImageUrl(candidate, source),
     } }), retain_content_encoded: !metadataOnly && source.search_index_policy === 'feed_body_text',
   });
   const articles: DiscoveredArticle[] = [];
@@ -224,7 +224,7 @@ async function parseConfiguredPublisherRssFeed(xml: string, source: Source, rout
     const substackArticleEvidence = !isSubstackPublisherDomain(source) || isPublicSubstackArticleUrl(canonical, source);
     const preview = substackArticleEvidence &&
       (source.image_policy === 'remote_preview' || metadataOnly && source.image_policy === 'local_copy_permitted') ? [
-      ...item.preview_candidates.map(candidate => remotePreviewUrl(candidate.url, source)),
+      ...item.preview_candidates.map(candidate => publicImageUrl(candidate.url)),
       item.content_encoded_preview_url,
     ].find(Boolean) ?? null : null;
     articles.push({ canonical_url: canonical, canonical_url_hash: await canonicalUrlHash(canonical),

@@ -953,9 +953,13 @@ async function checkThumbnailWaitingCorrection(): Promise<void> {
   sqlite.exec(readFileSync('migrations/0059_cross_publisher_syndication_review.sql', 'utf8'));
   sqlite.exec(readFileSync('migrations/0074_bluesky_claim_recovery.sql', 'utf8'));
   sqlite.exec(readFileSync('migrations/0069_publisher_metadata_work.sql', 'utf8'));
+  // The detail endpoint returns the recorded image failure reason.
+  sqlite.exec(readFileSync('migrations/0077_publisher_image_recovery.sql', 'utf8'));
   sqlite.exec(readFileSync('migrations/0076_shared_publisher_image_metadata.sql', 'utf8'));
   sqlite.exec(readFileSync('migrations/0062_article_relevance_evidence.sql', 'utf8'));
   sqlite.exec(readFileSync('migrations/0078_substack_article_identity.sql', 'utf8'));
+  sqlite.exec(readFileSync('migrations/0041_source_domain_blocks.sql', 'utf8'));
+  sqlite.exec(readFileSync('migrations/0079_article_image_selections.sql', 'utf8'));
 
   insertStatusFixture(sqlite, 603, 'approved', false, 'trusted_source_auto');
   insertStatusFixture(sqlite, 604, 'approved', true, 'trusted_source_auto');

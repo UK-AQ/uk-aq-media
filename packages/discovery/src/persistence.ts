@@ -84,7 +84,7 @@ const UPDATE_DISCOVERY_METADATA_SQL = `
       AND NOT ${metadataEditProtectedSql('media_articles.id', 'image')}
       AND excluded.image_policy IN ('remote_preview', 'local_copy_permitted')
       AND media_articles.image_policy = excluded.image_policy
-      THEN excluded.image_platform_provenance ELSE media_articles.image_platform_provenance END,
+      THEN NULL ELSE media_articles.image_platform_provenance END,
     topics_json = CASE WHEN media_articles.topics_json = '[]' AND excluded.topics_json != '[]'
       THEN excluded.topics_json ELSE media_articles.topics_json END,
     display_title = coalesce(media_articles.display_title, excluded.display_title),
@@ -190,14 +190,14 @@ export function persistArticle(db: D1Database, source: Source, article: Discover
   INSERT INTO media_articles (source_key, canonical_url, canonical_url_hash,
     original_url, title, publisher, publisher_attribution_source, author, published_at, discovered_at, last_seen_at,
     topics_json, status, review_level, approval_method, approval_author_rule_key,
-    og_image_url, image_platform_provenance, image_policy, display_title, display_title_origin, preview_metadata_checked_at,
+    og_image_url, image_policy, display_title, display_title_origin, preview_metadata_checked_at,
     approved_at, mutation_key, created_at, updated_at)
     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
       CASE WHEN EXISTS (SELECT 1 FROM possible_duplicate) THEN 'pending' ELSE ? END,
       ?,
       CASE WHEN EXISTS (SELECT 1 FROM possible_duplicate) THEN NULL ELSE ? END,
       CASE WHEN EXISTS (SELECT 1 FROM possible_duplicate) THEN NULL ELSE ? END,
-      ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?,
       CASE WHEN EXISTS (SELECT 1 FROM possible_duplicate) THEN NULL ELSE ? END,
       CASE WHEN EXISTS (SELECT 1 FROM possible_duplicate) THEN NULL ELSE ? END,
       ?, ?
@@ -215,7 +215,7 @@ export function persistArticle(db: D1Database, source: Source, article: Discover
       article.publisher_attribution_source ?? 'unknown', storedAuthor,
       article.published_at, now, now, JSON.stringify(article.categories), editorial.status,
       source.review_level, editorial.approval_method, editorial.approval_author_rule_key,
-      article.preview_url, article.image_platform_provenance ?? null, source.image_policy, article.display_title, article.display_title_origin,
+      article.preview_url, source.image_policy, article.display_title, article.display_title_origin,
       article.preview_metadata_checked_at, editorial.status === 'approved' ? now : null,
       approvalObservationKey ?? discoveryKey, now, now, article.canonical_url_hash,
       article.canonical_url_hash,

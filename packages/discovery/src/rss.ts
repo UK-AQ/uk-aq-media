@@ -452,7 +452,8 @@ export function parseRssItems(xml: string, maxItems: number,
       review_excerpt: options.review_description ? reviewDescription(rawDescription(item.description)) : null,
       title_context: titleContext(item.description, options.title_context),
       preview_candidates: rawPreviewCandidates.map(([kind, candidate], rssOrder) =>
-        previewCandidate(kind, candidate, rssOrder)),
+        previewCandidate(kind, candidate, rssOrder))
+        .filter(candidate => !/^(?:https?:)?\/\/(?:[a-z0-9-]+\.)*gravatar\.com\//i.test(String(candidate.url))),
       content_encoded_preview_url: contentEncodedPreviewUrl(
         item['content:encoded'], contentEncodedPreview),
       content_encoded_html: options.retain_content_encoded

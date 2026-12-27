@@ -8,8 +8,7 @@ export type PublisherDomainIdentity = {
 
 type PublisherDomainInput = string | PublisherDomainIdentity;
 
-// Alternate publisher domains accepted for article URLs. Image URLs are still validated
-// through remotePreviewUrl and the publisher/CDN allow-list below.
+// Alternate publisher domains accepted for article URLs.
 const sourceDomainAliases: Readonly<Record<string, readonly string[]>> = {
   'the-independent': ['independent.co.uk'],
   'bbc-news': ['bbc.com'],
@@ -119,10 +118,11 @@ export function publisherHttpsUrl(raw: unknown, source: PublisherDomainInput): s
   } catch { return null; }
 }
 
+// The host tables below are ownership evidence for undeclared fallback images only
+// (visible page images, listing cards and feed-body images). See fallbackImageUrl.
 const sourcePreviewImageHostnames: Readonly<Record<string, readonly string[]>> = {
   'bbc-news': ['ichef.bbci.co.uk'],
   'sky-news': ['e3.365dm.com'],
-  'the-guardian': ['i.guim.co.uk'],
   openaq: ['cdn-images-1.medium.com'],
   'phys-org': ['scx2.b-cdn.net'],
 };
@@ -138,14 +138,13 @@ const publisherDomainPreviewImageHostnames: Readonly<Record<string, readonly str
 const WORDPRESS_PHOTON_HOSTS = new Set(['i0.wp.com', 'i1.wp.com', 'i2.wp.com', 'i3.wp.com']);
 
 export type ImagePlatform = 'squarespace' | 'webflow' | 'shopify';
-export type ExactArticleImageEvidence = {
+export type ImagePlatformTenants = Partial<Record<ImagePlatform, string | null>>;
+type OperatorExactImageEvidence = {
   article: string;
+  sourceKey: string;
   image: string;
-  selectedImage?: string;
   publisher: string;
-};
-export type ImagePlatformTenants = Partial<Record<ImagePlatform, string | null>> & {
-  exactArticleImage?: ExactArticleImageEvidence;
+  confirmed: true;
 };
 export type StoredPreviewIdentity = PublisherDomainIdentity & {
   og_image_url?: string | null;
@@ -153,7 +152,6 @@ export type StoredPreviewIdentity = PublisherDomainIdentity & {
 };
 
 const SITE_ID = /^[a-f0-9]{24}$/i;
-const SHOPIFY_STORE_NAMESPACE = /^[0-9]+\/[0-9]+\/[0-9]+\/[0-9]+$/;
 const sharedImageCdns = new Map<string, { platform: ImagePlatform; path: RegExp }>([
   ['static1.squarespace.com', { platform: 'squarespace', path: /^\/static\/([a-fA-F0-9]{24})\/(.+)$/ }],
   ['images.squarespace-cdn.com', { platform: 'squarespace', path: /^\/content\/(?:v1\/)?([a-fA-F0-9]{24})\/(.+)$/ }],
@@ -171,86 +169,37 @@ const verifiedPlatformTenants = new Map<string, Partial<Record<ImagePlatform, re
   ['iqair.com', { shopify: ['1/0677/4059/8571'] }],
 ]);
 
-export function imagePlatformSiteId(value: unknown, platform: ImagePlatform = 'squarespace'): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  if (platform === 'shopify') return SHOPIFY_STORE_NAMESPACE.test(value) ? value : undefined;
-  return SITE_ID.test(value) ? value.toLowerCase() : undefined;
+export function imagePlatformSiteId(value: unknown): string | undefined {
+  return typeof value === 'string' && SITE_ID.test(value) ? value.toLowerCase() : undefined;
 }
 
-function normalisedExactArticleImageUrl(declaredImage: string): string | null {
-  const url = safeImageUrl(declaredImage);
-  if (!url) return null;
-  const shared = sharedImageCdns.get(url.hostname);
-  if (shared?.platform !== 'squarespace' || url.protocol !== 'http:') return null;
-  const [, site, asset] = shared.path.exec(url.pathname) ?? [];
-  if (!site || !validAssetPath(asset)) return null;
-  return declaredImage.replace(/^http:/i, 'https:');
+/** The exact image URL an authenticated operator selected for an article. */
+export function operatorSelectedImageUrl(raw: unknown): string | null {
+  return typeof raw === 'string' && /^https:/i.test(raw) ? publicImageUrl(raw) : null;
 }
 
-function exactArticleImageSelectionMatches(evidence: ExactArticleImageEvidence,
-  candidateImage: string): boolean {
-  const normalisedImage = normalisedExactArticleImageUrl(evidence.image);
-  const selectedImage = normalisedImage ?? evidence.image;
-  if (evidence.selectedImage !== undefined && evidence.selectedImage !== selectedImage) return false;
-  return candidateImage === evidence.image || candidateImage === selectedImage;
+export function operatorSelectedImageProvenance(image: string, source: PublisherDomainIdentity): string {
+  const publisher = normaliseDomain(source.canonical_domain);
+  // The empty tenants record keeps protected choices readable by the previous release on rollback.
+  return JSON.stringify({ image, publisher, operatorExactImage: { article: source.canonical_url,
+    sourceKey: source.source_key, image, publisher, confirmed: true }, tenants: {} });
 }
 
-export function exactArticleImageEvidenceMatches(image: string,
-  source: PublisherDomainIdentity, evidence: ExactArticleImageEvidence | undefined): boolean {
-  return Boolean(evidence && evidence.article === source.canonical_url &&
-    evidence.publisher === normaliseDomain(source.canonical_domain) &&
-    exactArticleImageSelectionMatches(evidence, image));
-}
-
-export function previewImageProvenance(image: string | null, source: PublisherDomainIdentity,
-  tenants?: ImagePlatformTenants): string | null {
-  const squarespace = tenants?.squarespace === null ? null : imagePlatformSiteId(tenants?.squarespace, 'squarespace');
-  const webflow = tenants?.webflow === null ? null : imagePlatformSiteId(tenants?.webflow, 'webflow');
-  const shopify = tenants?.shopify === null ? null : imagePlatformSiteId(tenants?.shopify, 'shopify');
-  const inspected = image ? inspectPreviewImageUrl(image, source, undefined, tenants) : null;
-  const selectedImage = inspected?.url ?? null;
-  if (inspected?.url && inspected.platform === 'shopify' && inspected.tenantId && shopify === undefined && !tenants?.exactArticleImage) {
-    tenants = { ...tenants, shopify: inspected.tenantId };
-  }
-  const verifiedShopify = tenants?.shopify === null ? null : imagePlatformSiteId(tenants?.shopify, 'shopify');
-  const exactEvidence = tenants?.exactArticleImage;
-  const exactArticleImage = selectedImage && exactArticleImageEvidenceMatches(selectedImage, source, exactEvidence)
-    ? { ...exactEvidence!, selectedImage } : undefined;
-  return selectedImage && (exactArticleImage || squarespace !== undefined || webflow !== undefined ||
-      verifiedShopify !== undefined) ? JSON.stringify({
-    image: selectedImage, publisher: normaliseDomain(source.canonical_domain),
-    ...(exactArticleImage ? { exactArticleImage } : {}),
-    tenants: {
-      squarespace, webflow,
-      ...(verifiedShopify !== undefined ? { shopify: verifiedShopify } : {}),
-    },
-  }) : null;
-}
-
-export function storedImagePlatformTenants(source: StoredPreviewIdentity): ImagePlatformTenants | undefined {
-  if (!source.image_platform_provenance || !source.og_image_url) return undefined;
+/** Undefined without an operator selection; false when it belongs to another article, source or URL. */
+function operatorSelectionMatches(source: StoredPreviewIdentity): boolean | undefined {
+  if (!source.image_platform_provenance) return undefined;
   try {
-    const stored = JSON.parse(source.image_platform_provenance);
-    const storedImage = source.og_image_url;
-    if (stored.image !== storedImage ||
-        stored.publisher !== normaliseDomain(source.canonical_domain) || !stored.tenants) return undefined;
-    const exact = stored.exactArticleImage as ExactArticleImageEvidence | undefined;
-    const storedSelectionMatches = exact && (exact.selectedImage === storedImage ||
-      exact.selectedImage === undefined && exact.image === storedImage);
-    const exactArticleImage = exact && storedSelectionMatches && source.canonical_url &&
-      exact.article === source.canonical_url && exact.publisher === stored.publisher &&
-      exactArticleImageSelectionMatches(exact, storedImage)
-      ? { article: exact.article, image: exact.image, selectedImage: storedImage,
-        publisher: exact.publisher } : undefined;
-    return {
-      ...(exactArticleImage ? { exactArticleImage } : {}),
-      squarespace: stored.tenants.squarespace === null ? null : imagePlatformSiteId(stored.tenants.squarespace, 'squarespace'),
-      webflow: stored.tenants.webflow === null ? null : imagePlatformSiteId(stored.tenants.webflow, 'webflow'),
-      ...(stored.tenants.shopify !== undefined ? {
-        shopify: stored.tenants.shopify === null ? null : imagePlatformSiteId(stored.tenants.shopify, 'shopify'),
-      } : {}),
-    };
-  } catch { return undefined; }
+    const operator = JSON.parse(source.image_platform_provenance).operatorExactImage as
+      OperatorExactImageEvidence | undefined;
+    if (!operator) return undefined;
+    return operator.confirmed === true && operator.article === source.canonical_url &&
+      operator.sourceKey === source.source_key && operator.image === source.og_image_url &&
+      operator.publisher === normaliseDomain(source.canonical_domain);
+  } catch { return false; }
+}
+
+export function isOperatorSelectedImage(source: StoredPreviewIdentity): boolean {
+  return operatorSelectionMatches(source) === true;
 }
 
 const CNA_IMAGE_HOST = 'dam.mediacorp.sg';
@@ -279,22 +228,6 @@ const publisherTenantImageCdns = new Map([
   }],
 ]);
 
-export function isPublisherTenantImageCdnUrl(url: string): boolean {
-  return publisherTenantImageCdns.has(new URL(url).hostname);
-}
-
-export function isSharedPlatformImageUrl(raw: string): boolean {
-  const url = safeImageUrl(raw);
-  return Boolean(url && sharedImageCdns.has(url.hostname));
-}
-
-export function requiresImageDomainCheck(url: string): boolean {
-  const { hostname } = new URL(url);
-  return hostname === CNA_IMAGE_HOST || publisherTenantImageCdns.has(hostname) ||
-    sharedImageCdns.has(hostname) || WORDPRESS_PHOTON_HOSTS.has(hostname) || hostname === 'substackcdn.com';
-}
-
-const SUBSTACK_DELIVERY_HOST = 'substackcdn.com';
 const SUBSTACK_ORIGIN_HOST = 'substack-post-media.s3.amazonaws.com';
 const SUBSTACK_TRANSFORMS = [
   /^\$s_![a-z0-9_-]{1,24}!$/i,
@@ -305,13 +238,6 @@ const SUBSTACK_TRANSFORMS = [
   /^h_[1-9]\d{0,3}$/i,
   /^c_(?:limit|fill|crop)$/i,
 ];
-
-export function isSubstackDeliveryImageUrl(raw: string): boolean {
-  try {
-    const url = new URL(raw);
-    return url.protocol === 'https:' && url.hostname === SUBSTACK_DELIVERY_HOST;
-  } catch { return false; }
-}
 
 function substackOriginFromDelivery(raw: string): string | null {
   const match = /^https:\/\/substackcdn\.com\/image\/fetch\/([^/?#]*)\/([^?#]+)$/i.exec(raw);
@@ -339,46 +265,24 @@ function substackOriginFromDelivery(raw: string): string | null {
   } catch { return null; }
 }
 
-function inspectSubstackDelivery(raw: unknown, source: PublisherDomainInput):
-  { url: string; reason?: never; rejectedHost?: never } |
-  { url?: never; reason: PreviewUrlFailure; rejectedHost?: string } | null {
-  if (typeof raw !== 'string' || !/^https:\/\/substackcdn\.com(?:\/|$)/i.test(raw)) return null;
-  if (raw.length > 2048 || /[\s\u0000-\u001f\u007f\\#]/.test(raw)) {
-    return { reason: 'invalid_preview_image_url', rejectedHost: SUBSTACK_DELIVERY_HOST };
-  }
-  if (!isSubstackPublisherDomain(source)) return { reason: 'invalid_preview_image_host', rejectedHost: SUBSTACK_DELIVERY_HOST };
-  let delivery: URL;
-  try { delivery = new URL(raw); }
-  catch { return { reason: 'invalid_preview_image_url', rejectedHost: SUBSTACK_DELIVERY_HOST }; }
-  if (delivery.protocol !== 'https:' || delivery.hostname !== SUBSTACK_DELIVERY_HOST || delivery.username ||
-      delivery.password || delivery.port || delivery.search || delivery.hash) {
-    return { reason: 'invalid_preview_image_url', rejectedHost: SUBSTACK_DELIVERY_HOST };
-  }
-  if (!/^\/image\/fetch\//.test(delivery.pathname)) {
-    return { reason: 'invalid_preview_image_path', rejectedHost: SUBSTACK_DELIVERY_HOST };
-  }
-  if (!substackOriginFromDelivery(raw)) {
-    return { reason: 'invalid_preview_image_path', rejectedHost: SUBSTACK_DELIVERY_HOST };
-  }
-  return { url: raw };
-}
-
+/** The image URL plus each origin embedded in it (resizers and proxies), for domain-block checks. */
 export function imageDomainCheckTargets(rawUrl: string): string[] {
   const url = new URL(rawUrl);
-  const targets = [url.href];
-  if (url.hostname === SUBSTACK_DELIVERY_HOST) {
-    const origin = substackOriginFromDelivery(rawUrl);
-    if (origin) targets.push(origin);
+  const targets = new Set([url.href]);
+  let embedded = `${url.pathname}${url.search}`;
+  for (let pass = 0; pass < 3; pass++) {
+    embedded = embedded.replace(/%([2-7][0-9a-f])/gi, (_match, hex: string) =>
+      String.fromCharCode(Number.parseInt(hex, 16)));
   }
-  if (WORDPRESS_PHOTON_HOSTS.has(url.hostname)) {
-    const origin = /^\/([a-z0-9.-]+)\/wp-content\/uploads\/(.+)$/i.exec(url.pathname)?.[1];
-    if (origin) targets.push(`https://${origin}/`);
-  }
-  return targets;
+  const label = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
+  const host = `((?:${label}\\.)+${label})`;
+  const add = (origin: string | undefined) => {
+    if (origin && origin.toLowerCase().replace(/^www\./, '').includes('.')) targets.add(`https://${origin.toLowerCase()}/`);
+  };
+  for (const match of embedded.matchAll(new RegExp(`(?:https?:/{1,2}|=//)(?:[^/?#@\\s]*@)?${host}`, 'gi'))) add(match[1]);
+  if (WORDPRESS_PHOTON_HOSTS.has(url.hostname)) add(new RegExp(`^/${host}/`, 'i').exec(url.pathname)?.[1]);
+  return [...targets];
 }
-
-export type PreviewUrlFailure = 'invalid_preview_image_url' | 'invalid_preview_image_host' |
-  'invalid_preview_image_path' | 'preview_image_tenant_missing' | 'preview_image_tenant_conflict';
 
 function validAssetPath(asset: string | undefined, requireExtension = true): boolean {
   if (!asset) return false;
@@ -394,14 +298,14 @@ function validAssetPath(asset: string | undefined, requireExtension = true): boo
 function safeImageUrl(raw: unknown, baseUrl?: string): URL | null {
   if (typeof raw !== 'string' || !raw || raw.length > 2048 || /[\s\u0000-\u001f\u007f#]/.test(raw)) return null;
   const rawPath = raw.split('?', 1)[0]!;
-  if (/\\|%(?:0[0-9a-f]|1[0-9a-f]|7f|2e|2f|5c|25)|(?:^|\/)\.{1,2}(?:\/|$)/i.test(rawPath)) return null;
+  if (/\\|%(?:0[0-9a-f]|1[0-9a-f]|7f|2e|5c)|(?:^|\/)\.{1,2}(?:\/|$)/i.test(rawPath)) return null;
   const authority = /^(?:https?:)?\/\/([^/?#]*)/i.exec(raw)?.[1];
   if (authority !== undefined && (!authority || /[:@%]/.test(authority))) return null;
   if (/^[a-z][a-z\d+.-]*:/i.test(raw) && authority === undefined) return null;
   try {
     const url = new URL(raw, baseUrl);
     const host = url.hostname;
-    // Preview destinations must be public DNS names on an allowed publisher or CDN.
+    // Preview destinations must be public DNS names.
     if (url.username || url.password || url.port || host.length > 253 || !host.includes('.') ||
         !host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) ||
         /(?:^|\.)(?:localhost|local|localdomain|internal|lan|home|onion)$|\.$|^(?:[0-9]+\.){3}[0-9]+$/.test(host)) return null;
@@ -409,58 +313,54 @@ function safeImageUrl(raw: unknown, baseUrl?: string): URL | null {
   } catch { return null; }
 }
 
-export function inspectPreviewImageUrl(raw: unknown, source: PublisherDomainInput, baseUrl?: string,
-  tenants?: ImagePlatformTenants): { url: string; reason?: never; rejectedHost?: never; platform?: ImagePlatform; tenantId?: string } |
-  { url?: never; reason: PreviewUrlFailure; rejectedHost?: string } {
-  const substack = inspectSubstackDelivery(raw, source);
-  if (substack) return substack;
+/**
+ * The rule for an article's own declared share or feed image, an operator-selected
+ * image and any stored image: a safely parsed public HTTPS URL on any host.
+ */
+export function publicImageUrl(raw: unknown, baseUrl?: string): string | null {
   const url = safeImageUrl(raw, baseUrl);
-  if (!url) return { reason: 'invalid_preview_image_url' };
-  const { hostname, pathname } = url;
-  const shared = sharedImageCdns.get(hostname);
+  if (!url) return null;
   // Absolute publisher URLs may carry signed queries. Preserve their spelling.
-  const selected = typeof raw === 'string' && /^https?:\/\//i.test(raw) ? raw : url.href;
-  const legacy = shared?.platform === 'squarespace' && url.protocol === 'http:';
-  if (url.protocol !== 'https:' && !legacy) return { reason: 'invalid_preview_image_url', rejectedHost: hostname };
-  const domain = normaliseDomain(typeof source === 'string' ? source : source.canonical_domain);
-  const reject = (reason: PreviewUrlFailure) => ({ reason, rejectedHost: hostname });
-  if (typeof source !== 'string' && source.source_key === 'the-guardian') {
-    return hostname === 'i.guim.co.uk' ? { url: selected } : reject('invalid_preview_image_host');
+  const selected = /^https?:\/\//i.test(raw as string) ? raw as string : url.href;
+  if (url.protocol === 'https:') return selected;
+  return sharedImageCdns.get(url.hostname)?.platform === 'squarespace'
+    ? selected.replace(/^http:/i, 'https:') : null;
+}
+
+/**
+ * The stricter rule for images the article did not declare: visible page images,
+ * listing cards and feed-body images need evidence that the host serves this publisher.
+ */
+export function fallbackImageUrl(raw: unknown, source: PublisherDomainInput, baseUrl?: string,
+  tenants?: ImagePlatformTenants): string | null {
+  if (typeof raw === 'string' && /^https:\/\/substackcdn\.com(?:\/|$)/i.test(raw)) {
+    return raw.length <= 2048 && isSubstackPublisherDomain(source) && substackOriginFromDelivery(raw) ? raw : null;
   }
+  const selected = publicImageUrl(raw, baseUrl);
+  if (!selected) return null;
+  const url = new URL(selected);
+  const { hostname, pathname } = url;
+  if (/%(?:2f|25)/i.test(pathname)) return null;
+  const domain = normaliseDomain(typeof source === 'string' ? source : source.canonical_domain);
+  const shared = sharedImageCdns.get(hostname);
   if (shared) {
     const [, site, asset] = shared.path.exec(pathname) ?? [];
-    if (!site || !validAssetPath(asset)) return reject('invalid_preview_image_path');
+    if (!site || !validAssetPath(asset)) return null;
     const verified = verifiedPlatformTenants.get(domain)?.[shared.platform] ?? [];
     const observed = tenants?.[shared.platform];
-    if (observed === null) return reject('preview_image_tenant_conflict');
     const tenantId = site.toLowerCase();
+    if (observed === null || (!verified.length && !observed)) return null;
     for (const [owner, platforms] of verifiedPlatformTenants) {
-      if (owner !== domain && platforms[shared.platform]?.includes(tenantId)) {
-        return reject('preview_image_tenant_conflict');
-      }
+      const owned = platforms[shared.platform];
+      if (owner !== domain && (owned?.includes(tenantId) || observed && owned?.includes(observed))) return null;
     }
-    // Explicit contradictory tenant authority still wins over exact-asset evidence.
-    if (observed && [...verifiedPlatformTenants].some(([owner, platforms]) =>
-        owner !== domain && platforms[shared.platform]?.includes(observed))) {
-      return reject('preview_image_tenant_conflict');
-    }
-    const exact = tenants?.exactArticleImage;
-    const exactMatch = typeof source !== 'string' && Boolean(source.canonical_url) &&
-      exact?.article === source.canonical_url && exact?.publisher === domain && exact &&
-      exactArticleImageSelectionMatches(exact, selected);
-    if (!verified.length && !observed && !exactMatch) return reject('preview_image_tenant_missing');
-    if (tenantId !== observed && !verified.includes(tenantId) && !exactMatch) return reject('preview_image_tenant_conflict');
-    if (verified.length && observed && !verified.includes(observed) && (verified.includes(tenantId) || exactMatch)) {
-      return reject('preview_image_tenant_conflict');
-    }
-    const normalised = legacy ? normalisedExactArticleImageUrl(selected) : selected;
-    if (!normalised) return reject('invalid_preview_image_url');
-    return { url: normalised, platform: shared.platform, tenantId };
+    if (tenantId !== observed && !verified.includes(tenantId)) return null;
+    if (observed && !verified.includes(observed) && verified.includes(tenantId)) return null;
+    return selected;
   }
   if (WORDPRESS_PHOTON_HOSTS.has(hostname)) {
     const match = /^\/([a-z0-9.-]+)\/wp-content\/uploads\/(.+)$/i.exec(pathname);
-    if (!match?.[1] || !matchedPublisherDomain(match[1], source)) return reject('invalid_preview_image_host');
-    const assetValid = validAssetPath(match[2]);
+    if (!match?.[1] || !matchedPublisherDomain(match[1], source) || !validAssetPath(match[2])) return null;
     const queryAllowed = [...url.searchParams.entries()].every(([key, value]) => {
       const name = key.toLowerCase();
       if (name === 'w' || name === 'h' || name === 'quality') {
@@ -472,46 +372,29 @@ export function inspectPreviewImageUrl(raw: unknown, source: PublisherDomainInpu
       if (name === 'strip' || name === 'ssl') return /^(?:0|1|true|false)$/i.test(value);
       return false;
     }) && new Set([...url.searchParams.keys()].map(key => key.toLowerCase())).size === [...url.searchParams.keys()].length;
-    return assetValid && queryAllowed ? { url: selected } : reject('invalid_preview_image_path');
+    return queryAllowed ? selected : null;
   }
   const tenant = publisherTenantImageCdns.get(hostname);
   if (tenant) {
-    if (typeof source === 'string' || domain !== tenant.publisher) return reject('invalid_preview_image_host');
-    if (hostname === 's.hdnux.com') {
-      if (url.search) return reject('invalid_preview_image_path');
-      return tenant.path.test(pathname) ? { url: selected } : reject('invalid_preview_image_path');
-    }
-    if (hostname === 'wp.theyorkmix.com') {
-      if (url.search) return reject('invalid_preview_image_path');
-      const asset = tenant.path.exec(pathname)?.[1];
-      return asset && validAssetPath(asset) ? { url: selected } : reject('invalid_preview_image_path');
-    }
-    return tenant.path.test(pathname) ? { url: selected } : reject('invalid_preview_image_path');
+    if (typeof source === 'string' || domain !== tenant.publisher) return null;
+    const exactPath = tenant.path.exec(pathname);
+    if (!exactPath || (hostname === 's.hdnux.com' || hostname === 'wp.theyorkmix.com') && url.search ||
+        hostname === 'wp.theyorkmix.com' && !validAssetPath(exactPath[1])) return null;
+    return selected;
   }
   if (hostname === CNA_IMAGE_HOST) {
-    if (typeof source === 'string' || domain !== 'channelnewsasia.com') return reject('invalid_preview_image_host');
+    if (typeof source === 'string' || domain !== 'channelnewsasia.com') return null;
     const namespace = pathname.indexOf(CNA_IMAGE_NAMESPACE);
     return pathname.startsWith('/image/upload/') && namespace >= '/image/upload'.length &&
-      /[^/]/.test(pathname.slice(namespace + CNA_IMAGE_NAMESPACE.length))
-      ? { url: selected } : reject('invalid_preview_image_path');
+      /[^/]/.test(pathname.slice(namespace + CNA_IMAGE_NAMESPACE.length)) ? selected : null;
   }
-  if (matchedPublisherDomain(hostname, source) || typeof source !== 'string' && (
+  return matchedPublisherDomain(hostname, source) || typeof source !== 'string' && (
     (Object.hasOwn(sourcePreviewImageHostnames, source.source_key) &&
       sourcePreviewImageHostnames[source.source_key]!.includes(hostname)) ||
     (Object.hasOwn(publisherDomainPreviewImageHostnames, domain) &&
-      publisherDomainPreviewImageHostnames[domain]!.includes(hostname)))) return { url: selected };
-  return reject('invalid_preview_image_host');
-}
-
-export function remotePreviewUrl(raw: unknown, source: PublisherDomainInput, baseUrl?: string,
-  tenants?: ImagePlatformTenants): string | null {
-  return inspectPreviewImageUrl(raw, source, baseUrl, tenants).url ?? null;
+      publisherDomainPreviewImageHostnames[domain]!.includes(hostname))) ? selected : null;
 }
 
 export function storedRemotePreviewUrl(source: StoredPreviewIdentity): string | null {
-  return remotePreviewUrl(source.og_image_url, source, undefined, storedImagePlatformTenants(source));
-}
-
-export function guardianRemotePreviewUrl(raw: unknown): string | null {
-  return remotePreviewUrl(raw, { source_key: 'the-guardian', canonical_domain: 'theguardian.com' });
+  return operatorSelectionMatches(source) === false ? null : publicImageUrl(source.og_image_url);
 }

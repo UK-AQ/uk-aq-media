@@ -1,5 +1,5 @@
 import {
-  permitsImageMetadata, publisherHttpsUrl, remotePreviewUrl, type ImagePlatformTenants, type Source,
+  permitsImageMetadata, publisherHttpsUrl, fallbackImageUrl, type ImagePlatformTenants, type Source,
 } from '@uk-aq-media/core';
 import { ScanError } from './rss';
 import {
@@ -38,7 +38,7 @@ function decodeUrlEntities(value: string): string {
 function permitted(raw: string | null | undefined, articleUrl: string,
   source: PreviewSource): string | null {
   if (!raw) return null;
-  return remotePreviewUrl(decodeUrlEntities(raw.trim()), source, articleUrl, source.platformTenants);
+  return fallbackImageUrl(decodeUrlEntities(raw.trim()), source, articleUrl, source.platformTenants);
 }
 
 function structuredCandidates(value: unknown): string[] {

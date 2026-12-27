@@ -4,7 +4,7 @@ import {
   configuredDsawspIndex, discoverDsawsp, DSAWSP_INDEX_URL,
   extractDsawspArticleMetadata, extractDsawspIndexUrls, extractDsawspNextIndexUrl,
 } from '@uk-aq-media/discovery';
-import { initialEditorialState, remotePreviewUrl, SourceSchema, z } from '@uk-aq-media/core';
+import { initialEditorialState, fallbackImageUrl, SourceSchema, z } from '@uk-aq-media/core';
 
 const sources = z.array(SourceSchema).parse(JSON.parse(
   readFileSync('config/sources.seed.json', 'utf8'),
@@ -42,14 +42,14 @@ assert.deepEqual(extractDsawspArticleMetadata(metadataHtml, source), {
   title: 'Wood stoves as trash incinerators', publishedAt: '2026-09-09',
   category: 'Commentary', previewUrl: image,
 });
-assert.equal(remotePreviewUrl(image, source), image);
-assert.equal(remotePreviewUrl(image, sources.find(candidate => candidate.source_key === 'bbc-news')!), null);
+assert.equal(fallbackImageUrl(image, source), image);
+assert.equal(fallbackImageUrl(image, sources.find(candidate => candidate.source_key === 'bbc-news')!), null);
 for (const rejected of [
   'http://cdn.prod.website-files.com/image.jpg',
   'https://cdn.prod.website-files.com:443/image.jpg',
   'https://nested.cdn.prod.website-files.com/image.jpg',
   'https://cdn.prod.website-files.com.attacker.example/image.jpg',
-]) assert.equal(remotePreviewUrl(rejected, source), null);
+]) assert.equal(fallbackImageUrl(rejected, source), null);
 
 const requested: string[] = [];
 const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {

@@ -1,6 +1,5 @@
 import {
-  imageDomainCheckTargets, inspectPreviewImageUrl, remotePreviewUrl, storedImagePlatformTenants,
-  type ImagePlatform, type StoredPreviewIdentity,
+  fallbackImageUrl, imageDomainCheckTargets, publicImageUrl, type StoredPreviewIdentity,
 } from './canonical-url';
 import { HttpError } from './http';
 import { validJpegStructure } from './jpeg-structure';
@@ -31,41 +30,26 @@ async function cancel(response: Response): Promise<void> {
 
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 
-export async function fetchRemotePreviewImage(imageUrl: string, source: StoredPreviewIdentity,
+export async function fetchRemotePreviewImage(imageUrl: string,
   signal: AbortSignal, fetcher: typeof fetch = fetch,
   requireAllowedUrl?: (url: string) => Promise<void>): Promise<RemotePreviewImageFetchResult> {
-  const stored = storedImagePlatformTenants(source);
-  const tenants = imageUrl === source.og_image_url ||
-    imageUrl === remotePreviewUrl(source.og_image_url, source, undefined, stored) ? stored : undefined;
-  const selected = inspectPreviewImageUrl(imageUrl, source, undefined, tenants);
-  if (selected.reason) {
-    return { response: null, failure: 'redirect', reasonCode: selected.reason,
-      rejectedHost: selected.rejectedHost };
-  }
-  let candidate = selected;
+  const selected = publicImageUrl(imageUrl);
+  if (!selected) return { response: null, failure: 'redirect', reasonCode: 'invalid_preview_image_url' };
+  let requestUrl: string = selected;
 
   const visited = new Set<string>();
   const hosts = new Set<string>();
-  const visitedTenants = new Map<ImagePlatform, string>();
   for (let hop = 0; ; hop++) {
-    const requestUrl = candidate.url;
-    const { platform, tenantId } = candidate;
-    const hostname = new URL(requestUrl).hostname;
+    const { hostname, href: requestIdentity } = new URL(requestUrl);
     const rejected = (reasonCode: string, rejectedHost = hostname) => ({ response: null, failure: 'redirect' as const,
       reasonCode, requestHost: hostname, rejectedHost });
     if (signal.aborted) return { response: null, failure: 'timeout', requestHost: hostname };
-    const requestIdentity = new URL(requestUrl).href;
     if (visited.has(requestIdentity)) return rejected('redirect_loop');
     visited.add(requestIdentity);
-    if (platform && tenantId) {
-      const previous = visitedTenants.get(platform);
-      if (previous && previous !== tenantId && tenants?.[platform] !== tenantId) {
-        return rejected('preview_image_tenant_conflict');
-      }
-      visitedTenants.set(platform, tenantId);
-    }
+    hosts.add(hostname);
     if (requireAllowedUrl) {
       for (const checkUrl of imageDomainCheckTargets(requestUrl)) {
+        hosts.add(new URL(checkUrl).hostname);
         try { await requireAllowedUrl(checkUrl); }
         catch (error) {
           if (!(error instanceof HttpError) || !error.message.startsWith('publisher_domain_blocked:')) throw error;
@@ -103,15 +87,15 @@ export async function fetchRemotePreviewImage(imageUrl: string, source: StoredPr
     }
     if (hop === 3) return rejected('redirect_limit');
     if (/^http:/i.test(location)) return rejected('insecure_redirect');
-    const destination = inspectPreviewImageUrl(location, source, requestUrl, tenants);
-    if (destination.reason) return rejected(destination.reason, destination.rejectedHost ?? hostname);
-    candidate = destination;
+    const destination = publicImageUrl(location, requestUrl);
+    if (!destination) return rejected('invalid_preview_image_url');
+    requestUrl = destination;
   }
 }
 
 function isManchesterPresspageImage(url: string, source: StoredPreviewIdentity): boolean {
-  // remotePreviewUrl supplies the canonical publisher and tenant-path checks.
-  const permitted = remotePreviewUrl(url, source);
+  // fallbackImageUrl supplies the canonical publisher and tenant-path checks.
+  const permitted = fallbackImageUrl(url, source);
   return permitted !== null && new URL(permitted).hostname === 'content.presspage.com';
 }
 
@@ -136,12 +120,13 @@ function validRemoteImageSignature(bytes: Uint8Array, contentType: string): bool
 }
 
 export async function readRemotePreviewImage(imageUrl: string, source: StoredPreviewIdentity,
-  requireAllowedUrl: (url: string) => Promise<void>): Promise<{ bytes: Uint8Array; contentType: string; hosts: string[] }> {
+  requireAllowedUrl: (url: string) => Promise<void>,
+  manualExactAsset = false): Promise<{ bytes: Uint8Array; contentType: string; hosts: string[] }> {
   const controller = new AbortController();
   const { signal } = controller;
   const timeout = setTimeout(() => controller.abort(), 10_000);
   try {
-    const result = await fetchRemotePreviewImage(imageUrl, source, signal, fetch, requireAllowedUrl);
+    const result = await fetchRemotePreviewImage(imageUrl, signal, fetch, requireAllowedUrl);
     const responseHost = result.failure === null
       ? new URL(result.url).hostname
       : result.requestHost;
@@ -164,6 +149,10 @@ export async function readRemotePreviewImage(imageUrl: string, source: StoredPre
         undefined, upstream.status);
     }
     const declared = upstream.headers.get('Content-Type')?.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+    if (manualExactAsset && !['image/jpeg', 'image/png', 'image/webp'].includes(declared)) {
+      await cancel(upstream);
+      throw new RemotePreviewImageError(415, 'invalid_image_content_type', responseHost);
+    }
     const manchesterImage = isManchesterPresspageImage(imageUrl, source) &&
       isManchesterPresspageImage(result.url, source) &&
       isManchesterPresspageImage(upstream.url || result.url, source);

@@ -8,7 +8,7 @@ import {
 } from '@uk-aq-media/discovery';
 import {
   canonicalizeUrl, initialEditorialState, normaliseArticleAuthorForStorage,
-  publisherHttpsUrl, remotePreviewUrl,
+  publisherHttpsUrl, fallbackImageUrl,
   SourceSchema, z,
 } from '@uk-aq-media/core';
 import { MAX_CONTENT_ENCODED_PREVIEW_SCAN_BYTES } from
@@ -133,12 +133,12 @@ assert.equal(mumsParsed.articles[0]?.published_at, '2026-07-10T09:12:51.000Z');
 assert.deepEqual(mumsParsed.articles[0]?.categories, ['Diesel']);
 assert.equal(mumsParsed.articles[0]?.preview_url, mumsImage);
 assert.equal(mumsParsed.articles[0]?.feed_body_html, null);
-assert.equal(remotePreviewUrl(mumsImage, mumsForLungs), mumsImage);
+assert.equal(fallbackImageUrl(mumsImage, mumsForLungs), mumsImage);
 for (const rejected of [
   'https://images.squarespace-cdn.com/content/v1/another-site/image.png',
   'https://nested.images.squarespace-cdn.com/content/v1/60fe62a6c0eb074f99a31664/image.png',
   'https://images.squarespace-cdn.com:443/content/v1/60fe62a6c0eb074f99a31664/image.png',
-]) assert.equal(remotePreviewUrl(rejected, mumsForLungs), null);
+]) assert.equal(fallbackImageUrl(rejected, mumsForLungs), null);
 const source = publisherSources.find(candidate => candidate.source_key === 'bbc-news')!;
 assert.deepEqual(validatePublisherRssConfiguration({ ...source, publication_policy: 'unsupported' }), {
   routes: [], diagnostics: [{ code: 'unsupported_publication_policy' }, { code: 'invalid_source_schema' }],
@@ -168,14 +168,14 @@ assert.equal(parsed.articles[0]?.original_url, 'https://www.bbc.co.uk/news/a?utm
 assert.equal(parsed.articles[0]?.published_at, '2026-09-17');
 assert.equal(parsed.articles[0]?.preview_url, bbcPreview);
 assert.equal(parsed.articles[0]?.title_context, null);
-assert.equal(remotePreviewUrl(bbcPreview, source), bbcPreview);
+assert.equal(fallbackImageUrl(bbcPreview, source), bbcPreview);
 for (const rejected of [
   'https://other.bbci.co.uk/image.jpg',
   'http://ichef.bbci.co.uk/image.jpg',
   'https://user:secret@ichef.bbci.co.uk/image.jpg',
   'https://ichef.bbci.co.uk:443/image.jpg',
   'https://nested.ichef.bbci.co.uk/image.jpg',
-]) assert.equal(remotePreviewUrl(rejected, source), null);
+]) assert.equal(fallbackImageUrl(rejected, source), null);
 assert.deepEqual(configuredPublisherRssRouteKeys({ ...source,
   canonical_domain: 'bbc.com' }), []);
 assert.throws(() => canonicalizeUrl('https://regional.bbc.co.uk/news/a', source),
@@ -214,8 +214,8 @@ assert.equal(normaliseArticleAuthorForStorage('OpenAQ Team', openaq.name), 'Open
 assert.equal(normaliseArticleAuthorForStorage('Guardian', 'The Guardian'), 'Guardian');
 assert.equal('content_encoded_preview_url' in openaqParsed.articles[0]!, false);
 assert.doesNotMatch(JSON.stringify(openaqParsed.articles[0]), /RSS body marker/);
-assert.equal(remotePreviewUrl(openaqPreview, openaq), openaqPreview);
-assert.equal(remotePreviewUrl(bbcPreview, openaq), null);
+assert.equal(fallbackImageUrl(openaqPreview, openaq), openaqPreview);
+assert.equal(fallbackImageUrl(bbcPreview, openaq), null);
 for (const rejected of [
   'https://medium.com/_/stat?event=post.clientViewed',
   'https://attacker.example/image.png',
@@ -226,8 +226,8 @@ for (const rejected of [
   'https://cdn-images-2.medium.com/image.png',
   'https://nested.cdn-images-1.medium.com/image.png',
   'not a URL',
-]) assert.equal(remotePreviewUrl(rejected, openaq), null);
-assert.equal(remotePreviewUrl(openaqPreview, source), null);
+]) assert.equal(fallbackImageUrl(rejected, openaq), null);
+assert.equal(fallbackImageUrl(openaqPreview, source), null);
 assert.throws(() => canonicalizeUrl(openaqPreview, openaq), /off_source_article_url/);
 
 const bbcContentEncoded = await parsePublisherRssFeed(`<?xml version="1.0"?>
@@ -256,7 +256,7 @@ assert.equal(publisherHttpsUrl('https://independent.co.uk/news/legacy', independ
   'https://independent.co.uk/news/legacy');
 assert.equal(publisherHttpsUrl('https://news.independent.co.uk/legacy', independent),
   'https://news.independent.co.uk/legacy');
-assert.equal(remotePreviewUrl('https://static.independent.co.uk/image.jpg', independent),
+assert.equal(fallbackImageUrl('https://static.independent.co.uk/image.jpg', independent),
   'https://static.independent.co.uk/image.jpg');
 for (const rejected of [
   'https://independent.co.uk.attacker.example/article',
@@ -264,7 +264,7 @@ for (const rejected of [
   'https://attacker.example/image.jpg',
 ]) {
   assert.equal(publisherHttpsUrl(rejected, independent), null);
-  assert.equal(remotePreviewUrl(rejected, independent), null);
+  assert.equal(fallbackImageUrl(rejected, independent), null);
   assert.throws(() => canonicalizeUrl(rejected, independent), /off_source_article_url/);
 }
 console.log('Publisher RSS discovery checks passed');

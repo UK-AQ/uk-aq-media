@@ -1,4 +1,4 @@
-import { publisherHttpsUrl, remotePreviewUrl, type Source } from '@uk-aq-media/core';
+import { publisherHttpsUrl, fallbackImageUrl, type Source } from '@uk-aq-media/core';
 import { ScanError } from './rss';
 
 const MAX_BYTES = 512 * 1024;
@@ -19,7 +19,7 @@ function attributes(tag: string): Map<string, string> {
 
 function permitted(raw: string | null | undefined, articleUrl: string, source: Source): string | null {
   if (!raw) return null;
-  try { return remotePreviewUrl(new URL(raw.trim(), articleUrl).href, source); }
+  try { return fallbackImageUrl(new URL(raw.trim(), articleUrl).href, source); }
   catch { return null; }
 }
 

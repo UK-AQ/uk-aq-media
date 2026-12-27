@@ -116,7 +116,6 @@ export async function resolvePublisherHeadMetadata(article: string | PublisherAr
     image_request_host: metadata.imageRequestHost,
     image_rejected_host: metadata.imageRejectedHost ?? undefined,
     image_extraction_method: 'article_head' as const,
-    image_platform_provenance: metadata.previewProvenance,
     published_at_error: metadata.publishedAtConflict ? 'publication_date_conflict'
       : metadata.publishedAt ? null : metadata.publishedAtInvalid ? 'publication_date_invalid'
         : existing?.published_at ? null : 'publication_date_missing',
@@ -252,7 +251,6 @@ export async function resolvePublisherMetadata(db: D1Database, articleId: number
         if (listing) {
           metadata.image_url = listing.image_url;
           metadata.image_error = listing.image_error;
-          metadata.image_platform_provenance = listing.image_platform_provenance;
           metadata.image_rejected_host = listing.image_rejected_host ?? undefined;
           imageRequestHost = listing.image_request_host;
           imageExtractionMethod = 'first_party_listing';

@@ -40,17 +40,48 @@ export function reconciledHomepageLatestSixState(previous: HomepageLatestSixStat
   };
 }
 
+function publicImageAdmissionOpenSql(article: string): string {
+  return `NOT EXISTS (SELECT 1 FROM media_publisher_admission_deferrals admission
+    WHERE admission.released_at IS NULL AND (
+      admission.canonical_url_hash = ${article}.canonical_url_hash
+      OR admission.canonical_url_hash = (SELECT current_article.canonical_url_hash
+        FROM media_article_identity_aliases alias
+        JOIN media_articles current_article ON current_article.id = alias.article_id
+        WHERE alias.canonical_url_hash = ${article}.canonical_url_hash)
+      OR admission.canonical_url_hash IN (SELECT alias.canonical_url_hash
+        FROM media_article_identity_aliases alias
+        WHERE alias.article_id = ${article}.id)))`;
+}
+
 const HOMEPAGE_SNAPSHOT_CTE = `
   WITH latest_six AS (
     SELECT a.id, a.canonical_url, a.title, a.display_title, a.publisher, a.published_at, a.feed_sort_at,
-      CASE WHEN a.image_policy = 'remote_preview' AND s.image_policy = 'remote_preview'
-        THEN a.og_image_url
+      CASE WHEN s.retired_at IS NOT NULL OR NOT ${publicImageAdmissionOpenSql('a')} THEN NULL
+        WHEN selected.selection_type IS NOT NULL THEN CASE
+          WHEN selected.selection_type = 'publisher_upload'
+            AND a.image_policy = 'local_copy_permitted'
+            AND s.image_policy = 'local_copy_permitted'
+            AND s.retired_at IS NULL
+          THEN 'local:' || selected.content_sha256
+          WHEN selected.selection_type = 'independent_upload'
+            AND a.image_policy IS NOT 'blocked' AND s.image_policy IS NOT 'blocked'
+            AND s.retired_at IS NULL
+            AND json_type(selected.rights_json, '$.permitted_uses.public_website') = 'true'
+            AND json_type(selected.rights_json, '$.credit_required') = 'false'
+          THEN 'local:' || selected.content_sha256
+          ELSE NULL END
+        WHEN EXISTS (SELECT 1 FROM media_legacy_image_domain_blocked_articles blocked WHERE blocked.article_id=a.id) THEN NULL
+        WHEN a.image_policy = 'remote_preview' AND s.image_policy = 'remote_preview'
+        THEN CASE WHEN a.og_image_url IS NOT NULL THEN a.og_image_url
+          WHEN a.source_key='communities-against-woodsmoke' THEN 'placeholder:/source-images/communities-against-woodsmoke-default.png'
+          ELSE NULL END
         WHEN a.image_policy = 'local_copy_permitted'
           AND s.image_policy = 'local_copy_permitted'
           AND li.source_image_url = a.og_image_url
         THEN 'local:' || li.content_sha256 ELSE NULL END AS preview_image_url
     FROM media_articles a JOIN media_sources s ON s.source_key = a.source_key
     LEFT JOIN media_article_local_images li ON li.article_id = a.id
+    LEFT JOIN media_article_current_image_selections selected ON selected.article_id = a.id
     WHERE a.status = 'approved' AND ${publicSyndicationVisibilitySql('a')}
     ORDER BY a.feed_sort_at DESC, a.id DESC LIMIT 6
   ), snapshot AS (

@@ -12,9 +12,9 @@ Other CDN sites remain excluded. Verify real thumbnail retrieval in TEST before 
 
 The redesigned FFCA Webflow news index supplies candidate links; images are selected
 from each individual article's bounded presentation metadata rather than adjacent
-index images. The shared remote-preview validator permits the exact HTTPS host
-`cdn.prod.website-files.com` only under `/6a5c2ef397f2467acf4d41b7/` for the FFCA
-publisher domain. Other Webflow tenant paths remain excluded for FFCA. Migration
+index images. An article's own declared share image is accepted from any public HTTPS
+host. Undeclared visible page images on `cdn.prod.website-files.com` are accepted only
+under `/6a5c2ef397f2467acf4d41b7/` for the FFCA publisher domain. Migration
 0068 gives previously checked, image-less remote-preview articles a one-time
 recheck and normalises legacy domain-only publisher labels without changing
 editorial decisions or article identity.
@@ -623,8 +623,8 @@ article-head/body access remains disabled. For title AI only, the parser extract
 first HTML paragraph of RSS `description` as transient standfirst context and discards
 later paragraphs; `content:encoded` is never exposed.
 
-Guardian RSS image selection validates every candidate against the exact `i.guim.co.uk`
-boundary, prefers the largest trustworthy positive declared width, then height, then
+Guardian RSS image selection accepts feed item images from any public HTTPS host. It
+prefers the largest trustworthy positive declared width, then height, then
 `media:content`, image enclosure, `media:thumbnail`, and stable RSS order. Malformed or missing
 dimensions provide no size advantage. AQN retains the shared parser's existing candidate order,
 and normal rediscovery still fills only null images rather than replacing non-null selections.
@@ -666,18 +666,17 @@ content. The fallback remains subject to the same publisher-domain preview valid
 page chrome and external-host images are rejected, and no body prose or HTML is retained.
 
 Article canonical-domain validation remains separate from preview-image validation.
-OpenAQ article identity stays restricted to `openaq.medium.com`; only its preview policy
-permits exact host `cdn-images-1.medium.com`.
+OpenAQ article identity stays restricted to `openaq.medium.com`. Declared share images
+and feed item images may use any public HTTPS host; images found in its feed body must
+use `cdn-images-1.medium.com`.
 Admin **Reload metadata** is source-aware: OpenAQ reloads its configured
 `openaq-medium` RSS route, matches the existing article by canonical URL and uses that
 bounded RSS observation for its title/author/date/preview proposal. It does not fetch
 the Medium article page, whose bounded article-head response is expected to be 403.
 The OpenAQ RSS `content:encoded` scan remains limited to the first suitable permitted
 image URL; body HTML is discarded and is not exposed, persisted or supplied to AI.
-Phys.org article identity stays restricted to `phys.org`; its preview-image policy also
-permits the exact observed publisher image host `scx2.b-cdn.net`. No `b-cdn.net` wildcard
-or other CDN hostname is accepted. Guardian's existing exact `i.guim.co.uk` exception uses
-the same centralized source-specific preview-host mechanism.
+Phys.org article identity stays restricted to `phys.org`. Its undeclared visible page
+images may use only the publisher domain or `scx2.b-cdn.net`.
 
 Successful scans atomically persist articles, exactly one creation/auto-approval
 event per new identity, and run counters. Runs record bounded codes rather than

@@ -89,7 +89,19 @@ assert.equal(reconciledHomepageLatestSixState(previous,
 assert.equal(reconciledHomepageLatestSixState(previous, baseline, nextUpdatedAt).snapshot_json,
   previous.snapshot_json, 'changes outside the current six do not alter the snapshot');
 
-const state = { ...previous, generation: 11 };
+const state = {
+  ...previous,
+  generation: 11,
+  snapshot_json: homepageLatestSixSnapshot(
+    baseline.map((item, index) => index === 0
+      ? {
+          ...item,
+          preview_image_url:
+            'placeholder:/source-images/communities-against-woodsmoke-default.png',
+        }
+      : item),
+  ),
+};
 const rows = baseline.map((item, index) => ({
   ...item,
   source_key: index === 0 ? 'communities-against-woodsmoke' : 'ordinary-publisher',

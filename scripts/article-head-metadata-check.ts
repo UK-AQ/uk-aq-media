@@ -7,7 +7,7 @@ import { ScanError } from '../packages/discovery/src/rss';
 import { normalisePublisherHeadline, resolvePublisherHeadMetadata }
   from '../packages/discovery/src/publisher-metadata';
 import {
-  canonicalizeUrl, publisherHttpsUrl, remotePreviewUrl, type DiscoveredArticle, type Source,
+  canonicalizeUrl, publisherHttpsUrl, fallbackImageUrl, type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import { articleHeadHttpError, metadataImageChange } from
   '../apps/media-admin/src/editorial-dashboard';
@@ -24,8 +24,6 @@ const metadata = extractArticleHeadMetadata(`<head>
 assert.deepEqual(metadata, {
   ogImage: 'https://publisher.example/og.jpg',
   twitterImage: 'https://publisher.example/twitter.jpg',
-  imageHeadComplete: true,
-  imageMetadataAmbiguous: true,
   ogTitle: 'Short & useful — title',
   twitterTitle: 'Fallback title',
   htmlTitle: null,
@@ -215,7 +213,7 @@ const manualBbcSource: Source = {
   name: 'bbc.com',
   canonical_domain: 'bbc.com',
 };
-assert.equal(remotePreviewUrl(bbcPreview, manualBbcSource), bbcPreview);
+assert.equal(fallbackImageUrl(bbcPreview, manualBbcSource), bbcPreview);
 
 let visibleImageRequests = 0;
 globalThis.fetch = async () => {
@@ -302,7 +300,7 @@ const cleanAirFundSource: Source = {
 };
 const cleanAirFundPreview =
   'https://s40026.pcdn.co/wp-content/uploads/example-1200x875.jpeg.webp';
-assert.equal(remotePreviewUrl(cleanAirFundPreview, cleanAirFundSource), cleanAirFundPreview);
+assert.equal(fallbackImageUrl(cleanAirFundPreview, cleanAirFundSource), cleanAirFundPreview);
 
 const physOrgSource: Source = {
   ...source,
@@ -312,22 +310,22 @@ const physOrgSource: Source = {
   ai_content_policy: 'disabled',
 };
 const physOrgPreview = 'https://scx2.b-cdn.net/gfx/news/hires/2026/article.jpg';
-assert.equal(remotePreviewUrl(physOrgPreview, physOrgSource), physOrgPreview);
-assert.equal(remotePreviewUrl(physOrgPreview, source), null);
-assert.equal(remotePreviewUrl('https://other.b-cdn.net/gfx/article.jpg', physOrgSource), null);
-assert.equal(remotePreviewUrl('http://scx2.b-cdn.net/gfx/article.jpg', physOrgSource), null);
+assert.equal(fallbackImageUrl(physOrgPreview, physOrgSource), physOrgPreview);
+assert.equal(fallbackImageUrl(physOrgPreview, source), null);
+assert.equal(fallbackImageUrl('https://other.b-cdn.net/gfx/article.jpg', physOrgSource), null);
+assert.equal(fallbackImageUrl('http://scx2.b-cdn.net/gfx/article.jpg', physOrgSource), null);
 assert.equal(canonicalizeUrl('https://www.phys.org/news/article.html', physOrgSource),
   'https://phys.org/news/article.html');
 assert.throws(() => canonicalizeUrl(physOrgPreview, physOrgSource), /off_source_article_url/);
 
 globalThis.fetch = async () => new Response(`<head>
-  <meta property="og:image" content="https://cdn.example/rejected.jpg">
-  <meta name="twitter:image" content="https://images.publisher.example/accepted.jpg">
+  <meta property="og:image" content="https://cdn.example/share.jpg">
+  <meta name="twitter:image" content="https://images.publisher.example/twitter.jpg">
   <meta property="og:title" content="Compact publisher title">
 </head><body>must not be read</body>`, { headers: { 'Content-Type': 'text/html' } });
 try {
   const discovered = await discoverArticleHeadPreviewMetadata(article, source);
-  assert.equal(discovered.preview_url, 'https://images.publisher.example/accepted.jpg');
+  assert.equal(discovered.preview_url, 'https://cdn.example/share.jpg');
   assert.equal(discovered.display_title, 'Compact publisher title');
   assert.ok(discovered.preview_metadata_checked_at);
 } finally { globalThis.fetch = originalFetch; }
@@ -466,7 +464,8 @@ try {
   const recovered = await fetchArticleHeadMetadata(canonicalTarget, source, async url => { checked.push(url); });
   assert.equal(recovered.previewUrl, 'https://www.publisher.example/preview.jpg');
   assert.deepEqual(requests.splice(0), [canonicalTarget, originalTarget]);
-  assert.deepEqual(checked, [canonicalTarget, originalTarget]);
+  assert.deepEqual(checked, [canonicalTarget, originalTarget, 'https://www.publisher.example/preview.jpg'],
+    'the selected image is checked against domain blocks as well as the page');
   assert.equal(signals.size, 1);
 
   alternateRedirect = true;

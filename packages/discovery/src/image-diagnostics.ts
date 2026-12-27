@@ -1,6 +1,5 @@
 export type ImageDiagnosticCategory =
   | 'unsupported_image_host'
-  | 'unverified_platform_tenant'
   | 'invalid_image_namespace'
   | 'blocked_image_domain'
   | 'missing_image_metadata'
@@ -39,6 +38,13 @@ const METHODS = new Set<ImageExtractionMethod>([
   'first_party_listing', 'publisher_rss', 'guardian_rss', 'manual_remote_image', 'remote_image_fetch',
 ]);
 
+// Stored by checks before 27 December 2026. Rows keep them until their next image check.
+const WITHDRAWN_HOST_RULE_CODES = new Set([
+  'invalid_preview_image_host', 'unknown_preview_image_host', 'invalid_preview_image_path',
+  'image_destination_unverified', 'preview_image_tenant_missing', 'preview_image_tenant_conflict',
+  'preview_image_exact_asset_head_incomplete',
+]);
+
 export function safeDiagnosticHostname(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const host = value.trim().toLowerCase();
@@ -52,6 +58,9 @@ function diagnosticCode(raw: unknown): { code: string; category: ImageDiagnostic
       reason === 'preview_image_domain_blocked' || reason === 'image_domain_blocked' ||
       reason === 'listing_image_domain_blocked') {
     return { code: 'blocked_image_domain', category: 'blocked_image_domain' };
+  }
+  if (WITHDRAWN_HOST_RULE_CODES.has(reason)) {
+    return { code: 'withdrawn_image_host_rule', category: 'unsupported_image_host' };
   }
   const statuses = /^(?:article_head|listing|news_index|feed)_http_(\d{3})$/.exec(reason);
   if (statuses) {
@@ -78,20 +87,20 @@ function diagnosticCode(raw: unknown): { code: string; category: ImageDiagnostic
     publisher_http_504: 'publisher_access_failure',
     listing_unavailable: 'publisher_access_failure',
     listing_domain_blocked: 'publisher_access_failure',
-    invalid_preview_image_host: 'unsupported_image_host',
-    preview_image_tenant_missing: 'unverified_platform_tenant',
-    preview_image_tenant_conflict: 'unverified_platform_tenant',
-    preview_image_exact_asset_head_incomplete: 'unverified_platform_tenant',
-    invalid_preview_image_path: 'invalid_image_namespace',
+    withdrawn_image_host_rule: 'unsupported_image_host',
+    fallback_image_unverified: 'unsupported_image_host',
     invalid_preview_image_url: 'invalid_image_namespace',
     invalid_local_copy_publisher_image_url: 'invalid_image_namespace',
     publisher_image_is_article_url: 'invalid_image_namespace',
     preview_image_metadata_missing: 'missing_image_metadata',
     preview_image_metadata_ambiguous: 'ambiguous_image_metadata',
+    preview_image_article_unverified: 'ambiguous_image_metadata',
     publisher_restriction_deferred: 'metadata_repair_deferred',
     future_publication_date_deferred: 'metadata_repair_deferred',
     metadata_work_retry_exhausted: 'metadata_repair_deferred',
     metadata_rss_article_not_found: 'missing_image_metadata',
+    guardian_rss_recovery_incomplete: 'publisher_access_failure',
+    guardian_route_config_mismatch: 'publisher_access_failure',
     guardian_article_not_in_current_rss_window: 'missing_image_metadata',
     guardian_rss_image_missing: 'missing_image_metadata',
     guardian_rss_image_ambiguous: 'missing_image_metadata',

@@ -1,6 +1,6 @@
 import {
   canonicalizeUrl, canonicalUrlHash, isPublicSubstackArticleUrl, isSubstackPublisherDomain,
-  publisherHttpsUrl, remotePreviewUrl,
+  publisherHttpsUrl, fallbackImageUrl,
   type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import { parse, type DefaultTreeAdapterTypes } from 'parse5';
@@ -130,7 +130,7 @@ function listingImage(image: Element | undefined, url: string, source: Source, i
   try {
     const candidate = new URL(src, url);
     if (index.source_key === 'kings-college-london' && !exactPublisherHost(candidate, index)) return null;
-    return remotePreviewUrl(candidate.href, source);
+    return fallbackImageUrl(candidate.href, source);
   } catch { return null; }
 }
 

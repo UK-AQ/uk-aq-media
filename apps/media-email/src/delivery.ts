@@ -4,19 +4,20 @@ import { digestCursorRequest, digestRunStateAfterCursor, hash, iso, newDelivery,
 import { dailyWorkStillMatches, digestRequiresOperator } from './delivery-policy';
 import { MessageSizeError, serialize, submission, type Message } from './message';
 import { articleMessage, confirmationMessage, type EmailArticle } from './presentation';
-import { domainBlockedSql, publisherHostnameSql, sourcePresentationPlaceholderPath, storedRemotePreviewUrl,
+import { sourcePresentationPlaceholderPath, storedRemotePreviewUrl,
   type PublicPreviewSelection, type StoredPreviewIdentity } from '@uk-aq-media/core';
 import { submit } from './transport';
 import { httpsOrigin } from './config.mjs';
-type Article = Omit<EmailArticle,'preview_image_url'> & PublicPreviewSelection & StoredPreviewIdentity & { image_domain_blocked: number };
+type Article = Omit<EmailArticle,'preview_image_url'> & PublicPreviewSelection & StoredPreviewIdentity & { dashboard_image_eligible: number };
 const articleColumns=`a.id,a.source_key,a.title AS title,
   a.publisher,a.canonical_url,a.published_at,a.og_image_url,a.image_platform_provenance,s.canonical_domain,
   a.image_policy AS article_image_policy,s.image_policy AS source_image_policy,
-  ${domainBlockedSql(publisherHostnameSql('a.og_image_url'))} AS image_domain_blocked`;
-const imageJoins=`JOIN media_sources s ON s.source_key=a.source_key`;
+  selected.selection_type AS selected_image_type,
+  EXISTS (SELECT 1 FROM media_dashboard_image_eligible_articles ready WHERE ready.article_id=a.id) AS dashboard_image_eligible`;
+const imageJoins=`JOIN media_sources s ON s.source_key=a.source_key LEFT JOIN media_article_current_image_selections selected ON selected.article_id=a.id`;
 function emailImageUrl(env: Env, article: Article): string | null {
-  if (article.article_image_policy !== 'remote_preview' || article.source_image_policy !== 'remote_preview' ||
-      article.image_domain_blocked) return null;
+  if (article.selected_image_type || article.article_image_policy !== 'remote_preview' || article.source_image_policy !== 'remote_preview' ||
+      !article.dashboard_image_eligible) return null;
   const image = storedRemotePreviewUrl(article);
   if (image) return image;
   const placeholder = sourcePresentationPlaceholderPath(article);

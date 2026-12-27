@@ -127,8 +127,6 @@ export async function storeLocalImage(db: D1Database, bucket: R2Bucket,
     source_image_policy: input.sourceImagePolicy })) throw new Error('local_copy_not_permitted');
   const objectKey = localImageObjectKey(input.articleId, input.image);
   const sourceHash = await sha256(input.sourceImageUrl);
-  const previous = await db.prepare(`SELECT * FROM media_article_local_images WHERE article_id = ?`)
-    .bind(input.articleId).first<LocalImageRow>();
   const existingObject = await bucket.head(objectKey);
   if (!existingObject) {
     await bucket.put(objectKey, input.image.bytes, { httpMetadata: { contentType: input.image.contentType },
@@ -139,7 +137,8 @@ export async function storeLocalImage(db: D1Database, bucket: R2Bucket,
     JOIN media_sources s ON s.source_key = a.source_key
     WHERE a.id = ? AND a.revision = ? AND a.og_image_url = ?
       AND a.image_policy = 'local_copy_permitted'
-      AND s.image_policy = 'local_copy_permitted'`;
+      AND s.image_policy = 'local_copy_permitted' AND s.retired_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM media_article_image_selections selection WHERE selection.article_id = a.id)`;
   const pointer = db.prepare(`INSERT INTO media_article_local_images
       (article_id, object_key, source_image_url, source_image_url_hash, content_sha256,
        content_type, byte_size, acquisition_method, stored_at, updated_at)
@@ -162,7 +161,8 @@ export async function storeLocalImage(db: D1Database, bucket: R2Bucket,
         JOIN media_sources s ON s.source_key = a.source_key
         WHERE a.id = ? AND a.revision = ? AND a.og_image_url = ?
           AND a.image_policy = 'local_copy_permitted'
-          AND s.image_policy = 'local_copy_permitted'`}`)
+          AND s.image_policy = 'local_copy_permitted' AND s.retired_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM media_article_image_selections selection WHERE selection.article_id = a.id)`}`)
       .bind(input.requestKey, sourceHash, input.image.contentSha256, now,
         input.articleId, input.articleRevision, input.sourceImageUrl));
   }
@@ -186,9 +186,6 @@ export async function storeLocalImage(db: D1Database, bucket: R2Bucket,
     .bind(input.articleId, objectKey, input.sourceImageUrl, input.articleId,
       input.articleRevision + 1).first<LocalImageRow>();
   if (!stored) throw new Error('local_image_stale_write');
-  if (previous && previous.object_key !== objectKey) {
-    try { await bucket.delete(previous.object_key); }
-    catch { /* unreachable orphan is safe after the pointer changes */ }
-  }
+  // Content-addressed objects may be selected by an in-flight writer. Leave unreachable bytes intact.
   return stored;
 }

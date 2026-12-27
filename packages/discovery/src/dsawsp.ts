@@ -1,5 +1,5 @@
 import {
-  canonicalizeUrl, canonicalUrlHash, publisherHttpsUrl, remotePreviewUrl,
+  canonicalizeUrl, canonicalUrlHash, publisherHttpsUrl, fallbackImageUrl,
   type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import {
@@ -111,7 +111,7 @@ const DSAWSP_IMAGE_EXCLUDED_HINT = /(?:^|[\s_-])(avatar|brand|cookie|footer|head
 function dsawspImageCandidate(raw: string | null | undefined, articleUrl: string,
   source: DsawspPreviewSource): string | null {
   if (!raw) return null;
-  try { return remotePreviewUrl(new URL(raw.trim(), articleUrl).href, source); }
+  try { return fallbackImageUrl(new URL(raw.trim(), articleUrl).href, source); }
   catch { return null; }
 }
 

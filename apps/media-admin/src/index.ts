@@ -882,7 +882,7 @@ async function statusMutationResponse(env: MediaAdminEnv, id: number, receipt: N
 
 type BulkRequestRow = { article_ids_json: string; post_to_bluesky: number; post_to_facebook: number; post_to_threads: number };
 type BlueskyPublicationHoldRow = { bluesky_has_in_progress: number; bluesky_requires_reconciliation: number };
-type BulkTargetRow = { id: number; status: Status; og_image_url: string | null;
+type BulkTargetRow = { bluesky_image_eligible: number; id: number; status: Status; og_image_url: string | null;
   image_policy: string; source_image_policy: string; title: string; publisher: string;
   canonical_url: string } & BlueskyPublicationHoldRow;
 type DirectTargetRow = BulkTargetRow & {
@@ -901,12 +901,8 @@ function blueskyPublicationHold(row: BlueskyPublicationHoldRow) {
     hasUnknownRemoteState: Boolean(row.bluesky_requires_reconciliation) };
 }
 
-function blueskyImageEligible(row: Pick<BulkTargetRow, 'og_image_url' | 'image_policy' |
-  'source_image_policy'>): boolean {
-  return Boolean(row.og_image_url) && (
-    (row.image_policy === 'remote_preview' && row.source_image_policy === 'remote_preview') ||
-    (row.image_policy === 'local_copy_permitted' &&
-      row.source_image_policy === 'local_copy_permitted'));
+function blueskyImageEligible(row: { bluesky_image_eligible: number }): boolean {
+  return Boolean(row.bluesky_image_eligible);
 }
 type DirectRequestRow = { request_kind: 'single' | 'bulk'; article_ids_json: string;
   post_to_bluesky: number; post_to_facebook: number; post_to_threads: number };
@@ -938,6 +934,7 @@ async function bulkApprove(request: Request, env: MediaAdminEnv): Promise<Respon
     if (holds.length) return json({ error: 'bulk_approval_ineligible', failures: holds }, 409);
     const placeholders = ids.map(() => '?').join(', ');
     const { results } = await env.MEDIA_DB.prepare(`SELECT a.id, a.status, a.og_image_url,
+      EXISTS (SELECT 1 FROM media_bluesky_thumbnail_eligible_articles ready WHERE ready.article_id=a.id) AS bluesky_image_eligible,
       a.image_policy, s.image_policy AS source_image_policy, a.title, a.publisher, a.canonical_url,
       ${blueskyPublicationHoldColumns}
       FROM media_articles a JOIN media_sources s ON s.source_key = a.source_key
@@ -972,10 +969,7 @@ async function bulkApprove(request: Request, env: MediaAdminEnv): Promise<Respon
     const threadsGuard = manualThreadsGuard(env, requestedThreads ? ids : []);
     const now = new Date().toISOString();
     const eligibleImages = requestedBluesky
-      ? `AND a.og_image_url IS NOT NULL AND (
-          (a.image_policy = 'remote_preview' AND s.image_policy = 'remote_preview')
-          OR (a.image_policy = 'local_copy_permitted'
-            AND s.image_policy = 'local_copy_permitted'))` : '';
+      ? `AND EXISTS (SELECT 1 FROM media_bluesky_thumbnail_eligible_articles ready WHERE ready.article_id=a.id)` : '';
     const statements: D1PreparedStatement[] = [env.MEDIA_DB.prepare(`
       INSERT INTO media_admin_bulk_status_requests
         (request_key, article_ids_json, post_to_bluesky, post_to_facebook, post_to_threads, created_at)
@@ -1167,6 +1161,7 @@ async function directPublish(request: Request, env: MediaAdminEnv,
   if (replay) return directPublishResponse(env, key, kind, ids, replay, true);
   const placeholders = ids.map(() => '?').join(', ');
   const { results } = await db.prepare(`SELECT a.id, a.status, a.og_image_url,
+      EXISTS (SELECT 1 FROM media_bluesky_thumbnail_eligible_articles ready WHERE ready.article_id=a.id) AS bluesky_image_eligible,
     a.image_policy, s.image_policy AS source_image_policy, a.title, a.publisher, a.canonical_url,
     ${blueskyPublicationHoldColumns},
     (SELECT count(*) FROM media_bluesky_publications p WHERE p.article_id = a.id
@@ -1227,10 +1222,7 @@ async function directPublish(request: Request, env: MediaAdminEnv,
   if (bluesky) {
     guard.push(`NOT EXISTS (SELECT 1 FROM media_articles a JOIN media_sources s
       ON s.source_key = a.source_key WHERE a.id IN (${placeholders})
-      AND (a.og_image_url IS NULL OR NOT (
-        (a.image_policy = 'remote_preview' AND s.image_policy = 'remote_preview')
-        OR (a.image_policy = 'local_copy_permitted'
-          AND s.image_policy = 'local_copy_permitted'))))`);
+      AND NOT EXISTS (SELECT 1 FROM media_bluesky_thumbnail_eligible_articles ready WHERE ready.article_id=a.id))`);
     guardBindings.push(...ids);
     guard.push(`NOT EXISTS (SELECT 1 FROM media_bluesky_publications p
       WHERE p.article_id IN (${placeholders}) AND ${BLUESKY_MANUAL_PUBLISH_HOLD_SQL})`);
@@ -1318,11 +1310,12 @@ async function mutate(request: Request, env: MediaAdminEnv, id: number, action: 
     requestedBluesky, requestedFacebook, requestedThreads);
   if (replay) return statusMutationResponse(env, id, replay, true);
   const before = await db.prepare(`SELECT status, og_image_url, image_policy,
+    EXISTS (SELECT 1 FROM media_bluesky_thumbnail_eligible_articles ready WHERE ready.article_id=a.id) AS bluesky_image_eligible,
     title, publisher, canonical_url,
     ${blueskyPublicationHoldColumns},
     (SELECT image_policy FROM media_sources WHERE source_key = a.source_key) AS source_image_policy
     FROM media_articles a WHERE id = ?`).bind(id).first<{
-      status: Status; og_image_url: string | null; image_policy: string; source_image_policy: string;
+      status: Status; og_image_url: string | null; image_policy: string; source_image_policy: string; bluesky_image_eligible: number;
       title: string; publisher: string; canonical_url: string } & BlueskyPublicationHoldRow>();
   if (!before) {
     const racedReplay = await statusMutationReceipt(db, key, id, action,
@@ -1479,7 +1472,7 @@ export default {
       if (threadsResponse) return threadsResponse;
       const researchResponse = await handleResearchTopicsAdmin(request, url, env.MEDIA_DB);
       if (researchResponse) return researchResponse;
-      const editorialResponse = await handleEditorialDashboard(request, env, url);
+      const editorialResponse = await handleEditorialDashboard(request, env, url, ctx);
       if (editorialResponse) {
         // Editorial metadata corrections do not wake the social publication outbox.
         return !url.pathname.startsWith('/admin/source-domain-blocks') &&

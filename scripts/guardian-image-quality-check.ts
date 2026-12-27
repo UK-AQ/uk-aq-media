@@ -57,7 +57,8 @@ assert.equal(selectGuardianPreviewCandidate([{
   height: '9999',
   rss_order: 0,
 }, guardianImage('media:thumbnail', 'signed=abc&width=140', '140', null, 1)])?.url,
-  'https://i.guim.co.uk/img/media/example.jpg?signed=abc&width=140');
+  'https://images.example.invalid/image.jpg?width=9999',
+  'the Guardian feed item may supply its image from any public HTTPS host');
 
 assert.equal(selectGuardianPreviewCandidate([guardianImage(
   'media:content', 'signed=abc&width=700&quality=85', '700', null, 0,

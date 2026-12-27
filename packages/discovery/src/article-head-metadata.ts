@@ -1,10 +1,9 @@
 import {
-  canonicalizeUrl, exactArticleImageEvidenceMatches, HttpError, imageDomainCheckTargets,
-  isAolPublisherDomain, isPublicSubstackArticleUrl, isPublisherTenantImageCdnUrl,
+  canonicalizeUrl, fallbackImageUrl, HttpError, imageDomainCheckTargets,
+  isAolPublisherDomain, isPublicSubstackArticleUrl,
   isSubstackInboxUrl, isSubstackPublisherDomain, normaliseArticleAuthorForStorage,
-  imagePlatformSiteId, inspectPreviewImageUrl, previewImageProvenance, publisherDomains,
-  isSharedPlatformImageUrl, readRemotePreviewImage, RemotePreviewImageError,
-  publisherHttpsUrl, requiresImageDomainCheck, type ImagePlatformTenants,
+  imagePlatformSiteId, publicImageUrl, publisherDomains,
+  publisherHttpsUrl, type ImagePlatformTenants,
   type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import { ScanError } from './rss';
@@ -654,7 +653,6 @@ function webflowArticleHeader(document: DefaultTreeAdapterTypes.Document, headin
 
 export type ArticleHeadMetadata = {
   imageMetadataAmbiguous?: boolean;
-  imageHeadComplete?: boolean;
   platformTenants?: ImagePlatformTenants;
   ogImage: string | null;
   twitterImage: string | null;
@@ -685,7 +683,7 @@ type HeadInspection = { metadata: ArticleHeadMetadata; identity: ResponseIdentit
 
 // Only actual document boundaries count. Inline scripts can contain literal
 // HTML strings (including head/body tags); they are not page delimiters.
-type DocumentBoundaries = { headEnd?: number; bodyStart?: number; bodyClosed?: boolean; headComplete?: boolean };
+type DocumentBoundaries = { headEnd?: number; bodyStart?: number; bodyClosed?: boolean };
 
 function documentBoundaries(html: string): DocumentBoundaries {
   if (!/<\/head\s*>|<body\b|<\/body\s*>/i.test(html)) return {};
@@ -696,10 +694,8 @@ function documentBoundaries(html: string): DocumentBoundaries {
   const children = elementChildren(root);
   const head = children.find(element => element.tagName === 'head')?.sourceCodeLocation;
   const body = children.find(element => element.tagName === 'body')?.sourceCodeLocation;
-  const bodyStartTag = body?.startTag;
-  const omittedHeadClose = bodyStartTag && (!head || head.endOffset === bodyStartTag.startOffset);
   return { headEnd: head?.endTag?.startOffset, bodyStart: body?.startOffset,
-    bodyClosed: Boolean(body?.endTag), headComplete: Boolean(head?.endTag || omittedHeadClose) };
+    bodyClosed: Boolean(body?.endTag) };
 }
 
 function headMetadataPrefix(html: string, boundaries = documentBoundaries(html)): string {
@@ -789,8 +785,13 @@ function inspectArticleHead(html: string, finalUrl?: string, article?: ArticleId
   const passwordRequired = metadata.get('article:access_status')?.toLowerCase() === 'password_required';
   const restriction = passwordRequired ? 3 : [structured.explicitHeadline,
     rawText('og:title'), rawText('twitter:title'), rawHtmlTitle].some(protectedHeadline) ? 2 : undefined;
+  const imageDeclarations = ['og:image', 'og:image:secure_url', 'twitter:image'].filter(key => metadata.has(key));
+  const ogImage = metadata.get('og:image');
+  const secureOgImage = metadata.get('og:image:secure_url');
   const result: ArticleHeadMetadata = {
-    imageHeadComplete: Boolean(boundaries.headComplete),
+    // Repeated conflicting declarations, or a page not verified as this article, identify no single image.
+    ...(imageDeclarations.some(key => metadata.get(key) === null) || imageDeclarations.length && !identity.unscoped
+      ? { imageMetadataAmbiguous: true } : {}),
     ...(restriction ? { restriction } : {}),
     ...(structured.explicitHeadline ? { explicitHeadline: structured.explicitHeadline } : {}),
     ...(structured.verifiedHeadline ? { verifiedHeadline: structured.verifiedHeadline } : {}),
@@ -804,7 +805,8 @@ function inspectArticleHead(html: string, finalUrl?: string, article?: ArticleId
       ? { articleIdentityVerified: true } : {}),
     ...(title('og:type')?.toLowerCase() === 'article' ? { articleType: true } : {}),
     ...(structured.privateContent ? { privateContent: true } : {}),
-    ogImage: identity.social ? metadata.get('og:image') ?? metadata.get('og:image:secure_url') ?? null : null,
+    ogImage: identity.social
+      ? (secureOgImage && /^\s*http:/i.test(ogImage ?? 'http:') ? secureOgImage : ogImage) ?? null : null,
     twitterImage: identity.twitter ? metadata.get('twitter:image') ?? null : null,
     ogTitle: title('og:title'),
     twitterTitle: title('twitter:title'),
@@ -816,34 +818,6 @@ function inspectArticleHead(html: string, finalUrl?: string, article?: ArticleId
     author: byline ?? null,
     publishedAt: publication.publishedAt ?? null,
   };
-  // Exact asset evidence comes only from the verified first-party document head.
-  // Conflicting primary declarations cannot establish an asset association.
-  const primaryKeys = ['og:image', 'og:image:secure_url', 'twitter:image'];
-  const primary = primaryKeys.filter(key => metadata.has(key));
-  const candidates = primary.map(key => metadata.get(key));
-  const exactStructured = identity.structured ? structured.structuredImages ?? [] : [];
-  const imageValues = [...candidates, ...exactStructured];
-  const distinct = new Set(imageValues.filter((value): value is string => Boolean(value))
-    .map(value => decodeHtmlEntities(value).trim()));
-  const ambiguous = candidates.some(value => value === null) || distinct.size > 1;
-  if (ambiguous || primary.length > 0 && !identity.unscoped) result.imageMetadataAmbiguous = true;
-  const selected = distinct.size === 1 ? [...distinct][0] : undefined;
-  if (boundaries.headComplete && collectPlatform && article && identity.unscoped && identity.declared &&
-      !restriction && !structured.privateContent && !ambiguous && selected && isSharedPlatformImageUrl(selected) &&
-      (primary.length > 0 || exactStructured.length > 0)) {
-    const tenants = result.platformTenants;
-    // A differing site identifier needs corroboration by independent image declarations.
-    const inspected = inspectPreviewImageUrl(selected, article.source, finalUrl, tenants);
-    const corroborated = primary.includes('twitter:image') && primary.some(key => key.startsWith('og:')) ||
-      primary.length > 0 && exactStructured.length > 0;
-    if (inspected.reason === 'preview_image_tenant_missing' ||
-        inspected.reason === 'preview_image_tenant_conflict' && corroborated) {
-      result.platformTenants = { ...tenants, exactArticleImage: {
-        article: article.canonicalUrl, image: selected,
-        publisher: article.source.canonical_domain.toLowerCase().replace(/^www\./, ''),
-      } };
-    }
-  }
   return { metadata: result, identity };
 }
 
@@ -914,7 +888,8 @@ function extractMarkedPublisherMetadata(html: string, url: string, inspection: H
   // when both head declarations and the publisher's tenant image identify the article.
   const tenantImage = labourHomePreferred && article && identity.canonical && identity.openGraph &&
     previewImageFromPublisherMetadata(head, url, article.source);
-  const labourHomeHeadline = tenantImage && isPublisherTenantImageCdnUrl(tenantImage) ? head.ogTitle ?? undefined : undefined;
+  const labourHomeHeadline = tenantImage && article && fallbackImageUrl(tenantImage, article.source) &&
+    new URL(tenantImage).hostname === 'assets.nationbuilder.com' ? head.ogTitle ?? undefined : undefined;
   const documentElement = requireClosedDocument ? document.childNodes.find((node): node is MarkedElement =>
     'tagName' in node && node.tagName === 'html') : undefined;
   const closedDocument = documentElement?.sourceCodeLocation?.endTag && elementChildren(documentElement).some(element =>
@@ -952,71 +927,32 @@ type VisibleOptions = { enabled: true; needAuthor: boolean; needDate: boolean;
   needImage: boolean; needHeadline: boolean; expectedTitle?: string; verifyAccess?: boolean;
   allowLocalCopyMetadata?: boolean; revalidate?: boolean };
 
+/** The article's own declared share image, from any public HTTPS host. */
 function publisherPreviewSelection(metadata: ArticleHeadMetadata, url: string,
-  source: Pick<Source, 'source_key' | 'canonical_domain'>, allowExactAsset = true) {
+  source: Pick<Source, 'source_key' | 'canonical_domain'>): { url: string | null; reason: string | null } {
   if (isSubstackPublisherDomain(source) && (!isPublicSubstackArticleUrl(url, source) ||
       !metadata.articleIdentityVerified)) {
-    return { url: null, reason: 'invalid_preview_image_host', rejectedHost: 'substackcdn.com' };
+    return { url: null, reason: 'preview_image_article_unverified' };
   }
-  // Preserve ordinary publisher/tenant candidate ordering. Differing presentation
-  // variants only affect exceptional exact-asset corroboration.
-  const { exactArticleImage, ...ordinaryTenants } = metadata.platformTenants ?? {};
-  let reason: string | null = null;
-  let rejectedHost: string | null = null;
-  let tenantFailure: { reason: string; rejectedHost: string | null } | undefined;
-  const candidates = [metadata.ogImage, metadata.twitterImage, ...(metadata.structuredImages ?? [])];
+  const candidates = [metadata.ogImage, metadata.twitterImage, ...(metadata.structuredImages ?? [])]
+    .filter((candidate): candidate is string => Boolean(candidate));
   for (const candidate of candidates) {
-    if (!candidate) continue;
-    const candidateUrl = decodeHtmlEntities(candidate).trim();
-    if (isSharedPlatformImageUrl(candidateUrl) && metadata.identityDiagnostic &&
-        metadata.identityDiagnostic !== 'metadata_identity_slash_verified') {
-      return { url: null, reason: 'preview_image_metadata_ambiguous', rejectedHost: new URL(candidateUrl).hostname };
-    }
-    const checked = inspectPreviewImageUrl(candidateUrl, source, url, ordinaryTenants);
-    if (checked.url) return { url: checked.url, reason: null, rejectedHost: null };
-    if (!tenantFailure && (checked.reason === 'preview_image_tenant_missing' ||
-        checked.reason === 'preview_image_tenant_conflict')) {
-      tenantFailure = { reason: checked.reason, rejectedHost: checked.rejectedHost ?? null };
-    }
-    if (!reason) {
-      reason = checked.reason ?? null;
-      rejectedHost = checked.rejectedHost ?? null;
-    }
+    const image = publicImageUrl(decodeHtmlEntities(candidate).trim(), url);
+    if (image) return { url: image, reason: null };
   }
-
-  // The exceptional path is available only for a complete, identity-verified head
-  // and the exact asset for which corroboration was established.
-  if (allowExactAsset && tenantFailure && metadata.imageHeadComplete && !metadata.imageMetadataAmbiguous &&
-      exactArticleImage && metadata.articleIdentityVerified &&
-      candidates.some(candidate => candidate && decodeHtmlEntities(candidate).trim() === exactArticleImage.image)) {
-    const exactIdentity = articleUrlEvidence(url, url, new URL(exactArticleImage.article), source);
-    if (exactIdentity === 'exact' ||
-        exactIdentity === 'slash' && metadata.identityDiagnostic === 'metadata_identity_slash_verified') {
-      const checked = inspectPreviewImageUrl(exactArticleImage.image,
-        { ...source, canonical_url: exactArticleImage.article }, url, metadata.platformTenants);
-      if (checked.url) return { url: checked.url, reason: null, rejectedHost: null };
-    }
-  }
-  if (allowExactAsset && tenantFailure) {
-    return { url: null, reason: !metadata.imageHeadComplete ? 'preview_image_exact_asset_head_incomplete'
-      : metadata.imageMetadataAmbiguous ? 'preview_image_metadata_ambiguous' : tenantFailure.reason,
-      rejectedHost: tenantFailure.rejectedHost };
-  }
-  return { url: null, reason: reason ?? (metadata.imageMetadataAmbiguous ? 'preview_image_metadata_ambiguous' : null),
-    rejectedHost };
+  return { url: null, reason: candidates.length ? 'invalid_preview_image_url'
+    : metadata.imageMetadataAmbiguous ? 'preview_image_metadata_ambiguous' : null };
 }
 
 export function previewImageFromPublisherMetadata(metadata: ArticleHeadMetadata, url: string,
   source: Pick<Source, 'source_key' | 'canonical_domain'>): string | null {
-  // URL-only source-specific consumers cannot validate and persist exceptional provenance.
-  return publisherPreviewSelection(metadata, url, source, false).url;
+  return publisherPreviewSelection(metadata, url, source).url;
 }
 
 function visiblePublisherImage(html: string, url: string, source: Pick<Source,
   'source_key' | 'canonical_domain' | 'image_policy'>,
   inspected: Pick<ReturnType<typeof extractMarkedPublisherMetadata>, 'imageScope' | 'hasArticleScope' | 'unscopedImages'> & { metadata: ArticleHeadMetadata }) {
-  const { exactArticleImage: _exceptional, ...ordinaryTenants } = inspected.metadata.platformTenants ?? {};
-  const previewSource = { ...source, platformTenants: ordinaryTenants };
+  const previewSource = { ...source, platformTenants: inspected.metadata.platformTenants };
   if (isSubstackPublisherDomain(source) && (!isPublicSubstackArticleUrl(url, source) ||
       !inspected.metadata.articleIdentityVerified)) return null;
   if (!inspected.unscopedImages) return null;
@@ -1037,6 +973,7 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
   identity: ArticleIdentity, options?: VisibleOptions, labourHomePreferred = false, cardTextOnly = false):
   Promise<{ metadata: ArticleHeadMetadata; visibleImage: string | null; partialFailure: boolean }> {
   if (!response.body) throw new ScanError('article_head_missing_body');
+  const collectImageEvidence = !cardTextOnly && options?.needImage !== false;
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
   let bytes = 0;
@@ -1051,19 +988,10 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
     const inspected = prefix
       ? extractMarkedPublisherMetadata(prefix, url, head, identity, options?.expectedTitle,
         Boolean(options?.verifyAccess), requireClosedScope, labourHomePreferred,
-        requireClosedDocument, !cardTextOnly)
+        requireClosedDocument, collectImageEvidence)
       : { metadata: head.metadata, unscopedImages: head.identity.unscoped,
         imageScope: undefined, hasArticleScope: false };
     const { metadata, unscopedImages } = inspected;
-    if (partialFailure) {
-      // An interrupted metadata response cannot establish new exceptional authority,
-      // even if the head was parsed before subsequent article access checks finished.
-      metadata.imageHeadComplete = false;
-      if (metadata.platformTenants?.exactArticleImage) {
-        const { exactArticleImage: _discarded, ...ordinaryTenants } = metadata.platformTenants;
-        metadata.platformTenants = ordinaryTenants;
-      }
-    }
     if (metadata.restriction) return { metadata, visibleImage: null, partialFailure };
     if (unscopedImages && prefix && source.source_key === 'families-for-clean-air' &&
         options?.needDate && options.expectedTitle && !metadata.publishedAt && !metadata.publishedAtConflict) {
@@ -1081,14 +1009,14 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
   const hasPartial = (metadata: ArticleHeadMetadata): boolean => Boolean(
     metadata.author || metadata.publishedAt || metadata.explicitHeadline || metadata.ogTitle ||
       metadata.twitterTitle || metadata.htmlTitle || metadata.publisher || metadata.restriction ||
-      metadata.identityDiagnostic || publisherPreviewSelection(metadata, url, source).url);
+      metadata.identityDiagnostic || collectImageEvidence && publisherPreviewSelection(metadata, url, source).url);
   try {
     for (;;) {
       const { value, done } = await reader.read();
       if (done) {
         if (head) return finish(head, html);
         if (options || cardTextOnly) {
-          const partial = inspectArticleHead(html, url, identity, false, !cardTextOnly);
+          const partial = inspectArticleHead(html, url, identity, false, collectImageEvidence);
           if (options ? hasPartial(partial.metadata) :
             partial.identity.unscoped && hasSufficientEarlyMetadata(partial.metadata)) return finish(partial);
         }
@@ -1104,7 +1032,7 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
         const headOnly = body ? html.slice(0, bodyStart) : html;
         if (headEnd !== undefined && (bodyStart === undefined || headEnd < bodyStart)) {
           const htmlHead = html.slice(0, headEnd);
-          head = inspectArticleHead(html, url, identity, false, !cardTextOnly, boundaries);
+          head = inspectArticleHead(html, url, identity, false, collectImageEvidence, boundaries);
           const fields = head.metadata;
           webflow = Boolean(options && webflowMarkers(htmlHead));
           if (fields.restriction === 3 || !options || !options.verifyAccess && accessProbeComplete(boundaries.bodyClosed) &&
@@ -1114,7 +1042,7 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
         } else if (!cardTextOnly || body) {
           // Card text can wait for a head boundary. Parsing each growing prefix
           // repeatedly reads the same markup, structured data and identity evidence.
-          const partial = inspectArticleHead(html, url, identity, false, !cardTextOnly, boundaries);
+          const partial = inspectArticleHead(html, url, identity, false, collectImageEvidence, boundaries);
           webflow = Boolean(options && webflowMarkers(headOnly));
           if (body && (webflow || options)) {
             // HTML may omit the explicit head end tag before opening the body.
@@ -1144,7 +1072,7 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
       }
       if (bytes >= MAX_HEAD_BYTES) {
         if (head) return finish(head, html, false, true);
-        const partial = inspectArticleHead(html, url, identity, false, !cardTextOnly);
+        const partial = inspectArticleHead(html, url, identity, false, collectImageEvidence);
         if (options && hasPartial(partial.metadata)) return finish(partial);
         if (cardTextOnly && partial.identity.unscoped && hasSufficientEarlyMetadata(partial.metadata)) {
           return finish(partial);
@@ -1155,7 +1083,7 @@ async function readHtmlHead(response: Response, signal: AbortSignal, url: string
   } catch (error) {
     if (options && !labourHomePreferred) {
       if (head) return finish(head, html, true);
-      const partial = inspectArticleHead(html, url, identity, false, !cardTextOnly);
+      const partial = inspectArticleHead(html, url, identity, false, collectImageEvidence);
       if (hasPartial(partial.metadata)) return finish(partial, '', true);
     }
     if (error instanceof ScanError) throw error;
@@ -1170,7 +1098,7 @@ export async function fetchArticleHeadMetadata(article: string | PublisherArticl
   source: Pick<Source, 'source_key' | 'canonical_domain' | 'image_policy' | 'content_fetch_policy'>,
   requireAllowedUrl?: (url: string) => Promise<void>, options?: VisibleOptions | { cardTextOnly: true }):
   Promise<ArticleHeadMetadata & { previewUrl: string | null; previewError: string | null;
-    checkedAt: string; partialFailure: boolean; recovered: boolean; previewProvenance?: string | null;
+    checkedAt: string; partialFailure: boolean; recovered: boolean;
     imageRequestHost?: string; imageRejectedHost?: string | null }> {
   const cardTextOnly = Boolean(options && 'cardTextOnly' in options);
   const visibleOptions = options && 'enabled' in options ? options : undefined;
@@ -1214,22 +1142,18 @@ export async function fetchArticleHeadMetadata(article: string | PublisherArticl
       previewError: metadata.restriction ? 'publisher_restriction' : null,
       checkedAt: new Date().toISOString(), partialFailure, recovered,
       imageRequestHost: new URL(requestUrl).hostname, imageRejectedHost: null };
-    const selected = publisherPreviewSelection(metadata, requestUrl, source);
-    const rejectedArticleImage = selected.reason === 'preview_image_metadata_ambiguous' ||
-      selected.reason === 'preview_image_exact_asset_head_incomplete' ||
-      selected.reason?.startsWith('preview_image_tenant_');
-    let preview = selected.url ?? visibleImage;
-    let previewRejectedHost = selected.rejectedHost;
-    let tenants = metadata.platformTenants;
+    const imageRequested = visibleOptions?.needImage !== false;
+    const selected = imageRequested ? publisherPreviewSelection(metadata, requestUrl, source)
+      : { url: null, reason: null };
+    let preview = imageRequested ? selected.url ?? visibleImage : null;
     const identitySafe = !metadata.identityDiagnostic || metadata.identityDiagnostic === 'metadata_identity_slash_verified';
-    if (!preview && !rejectedArticleImage && !options && !route && identitySafe) {
+    if (!preview && selected.reason !== 'preview_image_metadata_ambiguous' && !options && !route && identitySafe) {
       try {
         preview = await fetchArticleVisiblePreviewImage(requestUrl, source, fetch, requireAllowedUrl,
           (html, finalUrl) => {
             const inspection = inspectArticleHead(html, finalUrl, identity);
             const candidate = extractMarkedPublisherMetadata(html, finalUrl, inspection, identity, undefined, false);
             if (candidate.metadata.restriction) return null;
-            tenants = candidate.metadata.platformTenants;
             return publisherPreviewSelection(candidate.metadata, finalUrl, source).url ??
               visiblePublisherImage(html, finalUrl, source, candidate);
           });
@@ -1244,7 +1168,7 @@ export async function fetchArticleHeadMetadata(article: string | PublisherArticl
         });
       } catch { /* Publisher-specific visible image is optional. */ }
     }
-    if (preview && requiresImageDomainCheck(preview) && requireAllowedUrl) {
+    if (preview && requireAllowedUrl) {
       let blockedTarget = preview;
       try {
         for (const target of imageDomainCheckTargets(preview)) {
@@ -1260,35 +1184,11 @@ export async function fetchArticleHeadMetadata(article: string | PublisherArticl
           imageRejectedHost: new URL(blockedTarget).hostname };
       }
     }
-    const scopedSource = { ...source, canonical_url: target.canonical_url };
-    const provenance = previewImageProvenance(preview, scopedSource, tenants);
-    if (preview && exactArticleImageEvidenceMatches(preview, scopedSource, tenants?.exactArticleImage)) {
-      // Do not persist asset-specific authority before bounded transport/content verification.
-      if (!requireAllowedUrl) {
-        return { ...metadata, previewUrl: null, previewError: 'preview_image_tenant_missing',
-          checkedAt: new Date().toISOString(), partialFailure, recovered,
-          imageRequestHost: new URL(requestUrl).hostname, imageRejectedHost: new URL(preview).hostname };
-      }
-      try {
-        await readRemotePreviewImage(preview, { ...scopedSource, og_image_url: preview,
-          image_platform_provenance: provenance }, requireAllowedUrl);
-      } catch (error) {
-        if (!(error instanceof RemotePreviewImageError)) throw error;
-        return { ...metadata, previewUrl: null,
-          previewError: error.upstreamStatus ? `image_upstream_http_${error.upstreamStatus}`
-            : error.reasonCode ?? error.message,
-          checkedAt: new Date().toISOString(),
-          partialFailure: partialFailure || error.status === 504 || error.message === 'image_upstream_failed',
-          recovered,
-          imageRequestHost: error.requestHost ?? new URL(requestUrl).hostname,
-          imageRejectedHost: error.rejectedHost ?? null };
-      }
-    }
-    const previewError = preview ? null : selected.reason ?? (identitySafe ? 'preview_image_metadata_missing' : 'preview_image_metadata_ambiguous');
+    const previewError = !imageRequested ? null : preview ? null
+      : selected.reason ?? (identitySafe ? 'preview_image_metadata_missing' : 'preview_image_metadata_ambiguous');
     return { ...metadata, previewUrl: preview, previewError,
-      previewProvenance: provenance,
       checkedAt: new Date().toISOString(), partialFailure, recovered,
-      imageRequestHost: new URL(requestUrl).hostname, imageRejectedHost: previewRejectedHost };
+      imageRequestHost: new URL(requestUrl).hostname, imageRejectedHost: null };
   }, { requireAllowedUrl, revalidate: visibleOptions?.revalidate,
     verifyLabourHomePreferred: metadata => ({
       identity_verified: Boolean(!metadata.identityDiagnostic && metadata.accessIdentityVerified),
@@ -1302,7 +1202,7 @@ export async function fetchArticleHeadMetadata(article: string | PublisherArticl
 export async function discoverArticleHeadPreviewMetadata(article: DiscoveredArticle,
   source: Source, requireAllowedUrl?: (url: string) => Promise<void>): Promise<Pick<DiscoveredArticle, 'preview_url' | 'display_title' |
     'display_title_origin' | 'preview_metadata_checked_at' | 'publisher_resolved_urls' |
-    'author' | 'published_at' | 'image_platform_provenance'>> {
+    'author' | 'published_at'>> {
   const resolvedUrls: string[] = [];
   const metadata = await fetchArticleHeadMetadata(article, source, async url => {
     if (requireAllowedUrl) await requireAllowedUrl(url);
@@ -1313,7 +1213,6 @@ export async function discoverArticleHeadPreviewMetadata(article: DiscoveredArti
   const previewUrl = metadata.previewUrl;
   return {
     preview_url: previewUrl,
-    image_platform_provenance: metadata.previewProvenance,
     author: article.author ?? normaliseArticleAuthorForStorage(metadata.author, source.name),
     published_at: article.published_at ?? publisherPublicationDate(metadata.publishedAt),
     display_title: displayTitle,

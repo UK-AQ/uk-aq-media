@@ -24,7 +24,9 @@ type Article = { canonical_url: string; original_url: string; title: string;
   social_did: string | null; id: number; revision: number;
   image_platform_provenance?: string | null;
   local_image_object_key: string | null; local_image_source_url: string | null;
-  local_image_content_type: string | null };
+  local_image_content_type: string | null; selected_image_type?: string | null;
+  selected_image_object_key?: string | null; selected_image_content_type?: string | null;
+  selected_image_content_sha256?: string | null };
 
 const XRPC = 'https://bsky.social/xrpc/';
 const MAX_ATTEMPTS = 5;
@@ -244,6 +246,21 @@ async function prepareBlueskyThumbnail(env: MediaDiscoveryEnv,
 
 export async function loadThumbnail(env: MediaDiscoveryEnv,
   article: Omit<Article, 'original_url'>, log?: PublicationStage): Promise<BlueskyThumbnail> {
+  if (article.selected_image_type) {
+    if (article.selected_image_type !== 'publisher_upload' ||
+        article.image_policy !== 'local_copy_permitted' || article.source_image_policy !== 'local_copy_permitted' ||
+        !article.selected_image_object_key || !article.selected_image_content_type) {
+      throw new PublicationError('thumbnail_missing');
+    }
+    const object = await env.MEDIA_IMAGES.get(article.selected_image_object_key);
+    if (!object) throw new PublicationError('thumbnail_missing');
+    if (object.size > MAX_LOCAL_IMAGE_BYTES) throw new PublicationError('thumbnail_too_large');
+    let image;
+    try { image = await validateLocalImageBytes(new Uint8Array(await object.arrayBuffer()), article.selected_image_content_type); }
+    catch { throw new PublicationError('thumbnail_invalid'); }
+    if (image.contentSha256 !== article.selected_image_content_sha256) throw new PublicationError('thumbnail_invalid');
+    return prepareBlueskyThumbnail(env, { bytes: image.bytes.buffer as ArrayBuffer, type: image.contentType }, log);
+  }
   if (!article.og_image_url) throw new PublicationError('thumbnail_missing');
   const remotePreview = article.image_policy === 'remote_preview' &&
     article.source_image_policy === 'remote_preview';
@@ -272,7 +289,7 @@ export async function loadThumbnail(env: MediaDiscoveryEnv,
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10_000);
   try {
-    const fetched = await fetchRemotePreviewImage(article.og_image_url, article, controller.signal, fetch,
+    const fetched = await fetchRemotePreviewImage(article.og_image_url, controller.signal, fetch,
       url => requirePublisherDomainAllowed(env.MEDIA_DB, url));
     const diagnostic = thumbnailFetchDiagnostic(fetched.failure,
       fetched.response && !fetched.response.ok ? fetched.response.status
@@ -309,6 +326,7 @@ export async function loadThumbnail(env: MediaDiscoveryEnv,
         sourceImagePolicy: article.source_image_policy,
         image: validated, acquisitionMethod: 'publisher_fetch',
       });
+      article.revision += 1; // storeLocalImage committed this exact capture revision.
       await reconcileHomepageLatestSix(env.MEDIA_DB);
     } catch (error) {
       const code = error instanceof Error ? error.message : '';
@@ -573,9 +591,13 @@ export async function consumeBluesky(message: Message<unknown>, env: MediaDiscov
       social.handle AS social_handle,
       social.account_did AS social_did, li.object_key AS local_image_object_key,
       li.source_image_url AS local_image_source_url,
-      li.content_type AS local_image_content_type FROM media_articles a
+      li.content_type AS local_image_content_type,
+      selected.selection_type AS selected_image_type, selected.object_key AS selected_image_object_key,
+      selected.content_type AS selected_image_content_type, selected.content_sha256 AS selected_image_content_sha256
+      FROM media_articles a
       JOIN media_sources s ON s.source_key = a.source_key
       LEFT JOIN media_article_local_images li ON li.article_id = a.id
+      LEFT JOIN media_article_current_image_selections selected ON selected.article_id=a.id
       LEFT JOIN media_source_social_accounts social ON social.source_key = a.source_key
         AND social.platform = 'bluesky' AND social.mention_enabled = 1
       WHERE a.id = ?`).bind(publication.article_id).first<Article>();
@@ -596,6 +618,7 @@ export async function consumeBluesky(message: Message<unknown>, env: MediaDiscov
       throw new PublicationError(claim.remotePossible ? 'bluesky_record_not_found' : 'bluesky_attempts_exhausted');
     }
     if (!result) {
+      if (!await env.MEDIA_DB.prepare('SELECT 1 FROM media_bluesky_thumbnail_eligible_articles WHERE article_id=?').bind(article.id).first()) throw new PublicationError('thumbnail_missing');
       stage('post_text_rendering');
       const rendered = renderBlueskyPost({ title: article.title,
         publisher: article.publisher, template: settings.default_message_template,
@@ -621,14 +644,18 @@ export async function consumeBluesky(message: Message<unknown>, env: MediaDiscov
             WHERE id = 1 AND publishing_enabled = 1 AND activation_event_id IS NOT NULL)
           AND EXISTS (SELECT 1 FROM media_articles a
             JOIN media_bluesky_thumbnail_eligible_articles ready ON ready.article_id = a.id
-            WHERE a.id = ? AND a.canonical_url = ? AND a.og_image_url = ? AND a.image_policy = ?)`)
+            WHERE a.id = ? AND a.canonical_url = ? AND a.og_image_url IS ? AND a.image_policy = ?
+              AND (SELECT selection_type FROM media_article_image_selections WHERE article_id=a.id) IS ?
+              AND (SELECT content_sha256 FROM media_article_image_selections WHERE article_id=a.id) IS ?
+              AND a.revision = ?)`)
         .bind(recordCreatedAt, publication.id, claim.attemptedAt, claim.attemptCount,
           wakeGeneration, new Date(dispatchAt + XRPC_TIMEOUT_MS).toISOString(),
-          article.id, canonicalUrl, article.og_image_url, article.image_policy).run();
+          article.id, canonicalUrl, article.og_image_url, article.image_policy, article.selected_image_type ?? null,
+          article.selected_image_content_sha256 ?? null, article.revision).run();
       if (!started.meta.changes) {
         const stillEligible = await env.MEDIA_DB.prepare(`SELECT a.id FROM media_articles a
           JOIN media_bluesky_thumbnail_eligible_articles ready ON ready.article_id = a.id
-          WHERE a.id = ? AND a.og_image_url = ? AND a.image_policy = ?`)
+          WHERE a.id = ? AND a.og_image_url IS ? AND a.image_policy = ?`)
           .bind(article.id, article.og_image_url, article.image_policy).first();
         if (!stillEligible) throw new PublicationError('thumbnail_missing');
         throw new PublicationError('bluesky_claim_lost', true);

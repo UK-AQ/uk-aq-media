@@ -1,5 +1,5 @@
 import {
-  canonicalizeUrl, canonicalUrlHash, publisherHttpsUrl, remotePreviewUrl,
+  canonicalizeUrl, canonicalUrlHash, publisherHttpsUrl, fallbackImageUrl,
   type DiscoveredArticle, type Source,
 } from '@uk-aq-media/core';
 import { decodeHtmlEntities, normaliseMetadataText } from './article-head-metadata';
@@ -149,7 +149,7 @@ async function readCards(response: Response, baseUrl: string, source: Source): P
           decodeHtmlEntities(element.getAttribute('src') ?? ''),
           background?.[1] ?? background?.[2] ?? background?.[3] ?? null,
         ]) {
-          const preview = remotePreviewUrl(resolveUrl(raw, baseUrl), source);
+          const preview = fallbackImageUrl(resolveUrl(raw, baseUrl), source);
           if (preview) {
             card.preview = preview;
             break;
