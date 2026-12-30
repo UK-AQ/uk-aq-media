@@ -188,6 +188,17 @@ export const GdeltCandidateInputSchema = z.object({
 }).strict();
 export type GdeltCandidateInput = z.infer<typeof GdeltCandidateInputSchema>;
 
+export const GdeltCoverageDocIdSchema = z.string().max(200).regex(/^[A-Za-z0-9_-]+$/);
+const GdeltTocCoverageSchema = z.object({
+  matched_docid_count: z.number().int().min(0).max(GDELT_MAX_MATCHED_CANDIDATES_PER_FILE),
+  unresolved_matched_docid_count: z.number().int().min(0).max(GDELT_MAX_MATCHED_CANDIDATES_PER_FILE),
+  exception: z.object({
+    doc_id: GdeltCoverageDocIdSchema,
+    reason: z.enum(['missing_id', 'unusable_metadata']),
+  }).strict().optional(),
+}).strict();
+export type GdeltTocCoverage = z.infer<typeof GdeltTocCoverageSchema>;
+
 export const GdeltFileStartSchema = z.object({
   run_id: z.uuid(), file_stamp: z.string().regex(/^\d{12}00$/),
   expected_chunks: z.number().int().min(0).max(100),
@@ -195,7 +206,20 @@ export const GdeltFileStartSchema = z.object({
   ngram_rows: z.number().int().nonnegative(), matches_seen: z.number().int().nonnegative(),
   malformed_ngram_rows: z.number().int().min(0).max(GDELT_MAX_DECOMPRESSED_BYTES),
   malformed_toc_rows: z.number().int().nonnegative(),
-}).strict();
+  toc_coverage: GdeltTocCoverageSchema.optional(),
+}).strict().refine(file => {
+  const coverage = file.toc_coverage;
+  if (!coverage) return true; // Legacy scanners omit TOC coverage evidence.
+  const matched = coverage.matched_docid_count;
+  const unresolved = coverage.unresolved_matched_docid_count;
+  if (unresolved > matched || matched > file.matches_seen ||
+    (matched === 0) !== (file.matches_seen === 0)) return false;
+  if (coverage.exception) {
+    return matched === 1 && unresolved === 1 && file.ngram_rows > 0 &&
+      file.malformed_ngram_rows === 0 && file.candidate_count === 0 && file.expected_chunks === 0;
+  }
+  return matched === 0 || unresolved < matched;
+});
 
 export const GdeltChunkSchema = z.object({
   run_id: z.uuid(), file_stamp: z.string().regex(/^\d{12}00$/),

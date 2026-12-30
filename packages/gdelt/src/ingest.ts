@@ -68,29 +68,39 @@ export async function startGdeltFile(db: D1Database, input: unknown,
   const data = GdeltFileStartSchema.parse(input);
   const run = await loadRun(db, data.run_id);
   validateFileInRun(run, data.file_stamp);
-  const existing = await db.prepare(`SELECT run_id, status, expected_chunks, candidate_count,
-    ngram_rows, matches_seen, malformed_ngram_rows, malformed_toc_rows
+  const coverageJson = data.toc_coverage ? JSON.stringify(data.toc_coverage) : null;
+  const existing = await db.prepare(`SELECT status, expected_chunks, candidate_count,
+    ngram_rows, matches_seen, malformed_ngram_rows, malformed_toc_rows, toc_coverage_json
     FROM media_gdelt_files WHERE file_stamp = ?`)
     .bind(data.file_stamp).first<Record<string, unknown>>();
-  if (existing?.status === 'processed') return { ok: true, replayed: true };
+  if (existing?.status === 'processed') {
+    if (data.toc_coverage?.exception && existing.toc_coverage_json !== coverageJson) {
+      throw new Error('gdelt_file_manifest_changed');
+    }
+    return { ok: true, replayed: true };
+  }
   if (existing) {
     for (const key of ['expected_chunks', 'candidate_count', 'ngram_rows', 'matches_seen',
       'malformed_ngram_rows', 'malformed_toc_rows'] as const) {
       if (Number(existing[key]) !== data[key]) throw new Error('gdelt_file_manifest_changed');
     }
-    await db.prepare(`UPDATE media_gdelt_files SET run_id = ?, last_processed_at = ?
-      WHERE file_stamp = ? AND status = 'processing'`).bind(data.run_id, now.toISOString(),
-        data.file_stamp).run();
+    const updated = await db.prepare(`UPDATE media_gdelt_files SET run_id = ?, last_processed_at = ?,
+      toc_coverage_json = coalesce(toc_coverage_json, ?)
+      WHERE file_stamp = ? AND status = 'processing'
+        AND (? IS NULL OR toc_coverage_json IS NULL OR toc_coverage_json = ?)
+      RETURNING file_stamp`).bind(data.run_id, now.toISOString(), coverageJson, data.file_stamp,
+        coverageJson, coverageJson).first<{ file_stamp: string }>();
+    if (!updated) throw new Error('gdelt_file_manifest_changed');
     return { ok: true, replayed: false };
   }
   const timestamp = now.toISOString();
   await db.prepare(`INSERT INTO media_gdelt_files
     (file_stamp, run_id, status, expected_chunks, candidate_count, ngram_rows, matches_seen,
-      malformed_ngram_rows, malformed_toc_rows, first_processed_at, last_processed_at)
-    VALUES (?, ?, 'processing', ?, ?, ?, ?, ?, ?, ?, ?)`)
+      malformed_ngram_rows, malformed_toc_rows, first_processed_at, last_processed_at, toc_coverage_json)
+    VALUES (?, ?, 'processing', ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     .bind(data.file_stamp, data.run_id, data.expected_chunks, data.candidate_count,
       data.ngram_rows, data.matches_seen, data.malformed_ngram_rows, data.malformed_toc_rows,
-      timestamp, timestamp).run();
+      timestamp, timestamp, coverageJson).run();
   return { ok: true, replayed: false };
 }
 
