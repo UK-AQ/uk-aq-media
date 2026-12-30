@@ -1,5 +1,5 @@
 import { createGunzip } from 'node:zlib';
-import { Readable, Transform } from 'node:stream';
+import { pipeline, Readable, Transform } from 'node:stream';
 import { canonicalizeUrl } from '@uk-aq-media/core';
 import {
   GDELT_CATCHUP_BUDGET_MS, GDELT_FILE_TIMEOUT_MS, GDELT_HEAD_TIMEOUT_MS,
@@ -10,10 +10,12 @@ import {
   GDELT_MAX_NEW_FILE_PAIRS, GDELT_MAX_NGRAM_COMPRESSED_BYTES,
   GDELT_MAX_TOC_COMPRESSED_BYTES, GDELT_MAX_TOC_LINE_BYTES, GDELT_MAX_TITLE_LENGTH,
   GDELT_MAX_UNRESOLVED_DOCID_SAMPLE,
-  GdeltCandidateInputSchema,
+  GdeltCandidateInputSchema, GdeltCoverageDocIdSchema,
   dateFromFileStamp, enumerateFileStamps, gdeltArticleIdentityUrl, gdeltFileUrls, gdeltSafeTarget,
-  matchGdeltFamilies, type GdeltCandidateInput, type GdeltFamilyKey,
+  matchGdeltFamilies, type GdeltCandidateInput, type GdeltFamilyKey, type GdeltTocCoverage,
 } from './contracts';
+
+const PAIR_COHERENCE_SAMPLE_SIZE = 64;
 
 type NgramMatch = Map<GdeltFamilyKey, Set<string>>;
 export type GdeltFileKind = 'ngrams' | 'toc';
@@ -32,6 +34,7 @@ export type GdeltTocResolutionDiagnostics = {
   matched_docid_count: number;
   unresolved_matched_docid_count: number;
   unresolved_matched_docid_sample: string[];
+  singleton_recovery_rejected?: 'invalid_pair_format' | 'pair_coherence_unproven' | 'invalid_doc_id';
 };
 
 export class GdeltTocResolutionError extends Error {
@@ -58,6 +61,7 @@ export type GdeltFileScan = {
   malformed_ngram_rows: number;
   malformed_toc_rows: number;
   toc_resolution: GdeltTocResolutionDiagnostics;
+  toc_coverage: GdeltTocCoverage;
 };
 
 export type GdeltBatchResult = {
@@ -121,8 +125,9 @@ function mergeFamilyMatches(target: NgramMatch, incoming: Map<GdeltFamilyKey, st
 export async function scanNgramLines(lines: AsyncIterable<string>,
   parseRow: (line: string) => ReturnType<typeof parseNgramLine> = parseNgramLine): Promise<{
   matched_docs: Map<string, NgramMatch>; ngram_rows: number; matches_seen: number;
-  malformed_ngram_rows: number;
+  malformed_ngram_rows: number; document_id_sample: Set<string>;
 }> {
+  const document_id_sample = new Set<string>();
   const matched_docs = new Map<string, NgramMatch>();
   let ngram_rows = 0;
   let matches_seen = 0;
@@ -139,6 +144,9 @@ export async function scanNgramLines(lines: AsyncIterable<string>,
       throw error;
     }
     ngram_rows++;
+    if (document_id_sample.size < PAIR_COHERENCE_SAMPLE_SIZE) {
+      document_id_sample.add(parsed.doc_id);
+    }
     const families = matchGdeltFamilies(parsed.quadgram);
     if (!families.size) continue;
     matches_seen++;
@@ -150,7 +158,7 @@ export async function scanNgramLines(lines: AsyncIterable<string>,
     }
   }
   if (ngram_rows === 0) throw new Error('gdelt_ngram_empty');
-  return { matched_docs, ngram_rows, matches_seen, malformed_ngram_rows };
+  return { matched_docs, ngram_rows, matches_seen, malformed_ngram_rows, document_id_sample };
 }
 
 function providerObservationDate(value: unknown): string | null {
@@ -180,24 +188,35 @@ function normalisedEnglishLanguage(value: string): 'English' | null {
   return language === 'en' || language === 'english' ? 'English' : null;
 }
 
-export function parseTocLine(line: string): ParsedToc | null {
+function readTocRow(line: string): { id: string; metadata: ParsedToc | null } | null {
   let value: unknown;
   try { value = JSON.parse(line); } catch { return null; }
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
   const id = typeof record.ID === 'string' || typeof record.ID === 'number'
     ? cleanText(String(record.ID), 200) : null;
+  if (!id) return null;
   const date = providerObservationDate(record.date);
   const lang = typeof record.lang === 'string' ? cleanText(record.lang, 50) : null;
   const title = typeof record.title === 'string'
     ? cleanText(record.title, GDELT_MAX_TITLE_LENGTH) : null;
   const url = typeof record.url === 'string' ? record.url : null;
-  return id && date && lang && title && url ? { id, date, lang, title, url } : null;
+  return { id, metadata: date && lang && title && url ? { id, date, lang, title, url } : null };
+}
+
+export function parseTocLine(line: string): ParsedToc | null {
+  return readTocRow(line)?.metadata ?? null;
 }
 
 export async function resolveTocLines(lines: AsyncIterable<string>, matchedDocs: Map<string, NgramMatch>,
-  fileStamp: string): Promise<{ candidates: GdeltCandidateInput[]; malformed_toc_rows: number;
-    toc_resolution: GdeltTocResolutionDiagnostics }> {
+  fileStamp: string,
+  ngramEvidence?: { document_id_sample: ReadonlySet<string>; malformed_ngram_rows: number },
+): Promise<{ candidates: GdeltCandidateInput[]; malformed_toc_rows: number;
+    toc_resolution: GdeltTocResolutionDiagnostics; toc_coverage: GdeltTocCoverage }> {
+  const singletonId = matchedDocs.size === 1 ? matchedDocs.keys().next().value : undefined;
+  let singletonSeen = false;
+  let unidentifiableTocRow = false;
+  let pairCoherent = false;
   const unresolved = new Set(matchedDocs.keys());
   const candidates = new Map<string, GdeltCandidateInput>();
   let malformed_toc_rows = 0;
@@ -205,10 +224,26 @@ export async function resolveTocLines(lines: AsyncIterable<string>, matchedDocs:
   for await (const line of lines) {
     if (!line) continue;
     tocRows++;
-    const parsed = parseTocLine(line);
+    const row = readTocRow(line);
+    if (!row) {
+      unidentifiableTocRow = true;
+      malformed_toc_rows++;
+      continue;
+    }
+    if (row.id === singletonId) singletonSeen = true;
+    const parsed = row.metadata;
     if (!parsed) { malformed_toc_rows++; continue; }
     const families = matchedDocs.get(parsed.id);
-    if (!families) continue;
+    if (!families) {
+      if (singletonId !== undefined && !pairCoherent &&
+        ngramEvidence?.document_id_sample.has(parsed.id)) {
+        try {
+          gdeltArticleIdentityUrl(parsed.url);
+          pairCoherent = true;
+        } catch { /* This row cannot establish pair coherence. */ }
+      }
+      continue;
+    }
     unresolved.delete(parsed.id);
     const language = normalisedEnglishLanguage(parsed.lang);
     if (!language) continue;
@@ -246,19 +281,37 @@ export async function resolveTocLines(lines: AsyncIterable<string>, matchedDocs:
     }
   }
   if (tocRows === 0) throw new Error('gdelt_toc_empty');
-  const toc_resolution = {
+  const toc_resolution: GdeltTocResolutionDiagnostics = {
     matched_docid_count: matchedDocs.size,
     unresolved_matched_docid_count: unresolved.size,
     unresolved_matched_docid_sample: [...unresolved].sort()
+      .filter(id => GdeltCoverageDocIdSchema.safeParse(id).success)
       .slice(0, GDELT_MAX_UNRESOLVED_DOCID_SAMPLE),
   };
+  const toc_coverage: GdeltTocCoverage = {
+    matched_docid_count: matchedDocs.size,
+    unresolved_matched_docid_count: unresolved.size,
+  };
   if (matchedDocs.size > 0 && unresolved.size === matchedDocs.size) {
-    throw new GdeltTocResolutionError(fileStamp, toc_resolution);
+    if (singletonId !== undefined && ngramEvidence) {
+      const safeId = GdeltCoverageDocIdSchema.safeParse(singletonId);
+      if (!safeId.success) {
+        toc_resolution.singleton_recovery_rejected = 'invalid_doc_id';
+      } else if (ngramEvidence.malformed_ngram_rows > 0 || unidentifiableTocRow) {
+        toc_resolution.singleton_recovery_rejected = 'invalid_pair_format';
+      } else if (!pairCoherent) {
+        toc_resolution.singleton_recovery_rejected = 'pair_coherence_unproven';
+      } else {
+        toc_coverage.exception = { doc_id: safeId.data,
+          reason: singletonSeen ? 'unusable_metadata' : 'missing_id' };
+      }
+    }
+    if (!toc_coverage.exception) throw new GdeltTocResolutionError(fileStamp, toc_resolution);
   }
   if (candidates.size > GDELT_MAX_MATCHED_CANDIDATES_PER_FILE) {
     throw new Error('gdelt_file_candidate_limit');
   }
-  return { candidates: [...candidates.values()], malformed_toc_rows, toc_resolution };
+  return { candidates: [...candidates.values()], malformed_toc_rows, toc_resolution, toc_coverage };
 }
 
 function byteGuard(maximum: number, code: string): Transform {
@@ -311,8 +364,10 @@ async function gzipLines(url: string, compressedLimit: number, fileStamp: string
     const length = Number(response.headers.get('content-length') ?? 0);
     if (Number.isFinite(length) && length > compressedLimit) throw new Error('gdelt_compressed_too_large');
     const input = Readable.fromWeb(response.body as never);
-    const output = input.pipe(byteGuard(compressedLimit, 'gdelt_compressed_too_large'))
-      .pipe(createGunzip()).pipe(byteGuard(GDELT_MAX_DECOMPRESSED_BYTES, 'gdelt_decompressed_too_large'));
+    const output = byteGuard(GDELT_MAX_DECOMPRESSED_BYTES, 'gdelt_decompressed_too_large');
+    // Forward failures from every stage to the stream consumed by boundedLines.
+    pipeline(input, byteGuard(compressedLimit, 'gdelt_compressed_too_large'),
+      createGunzip(), output, () => {});
     return (async function* () {
       try {
         yield* boundedLines(output, fileStamp, fileKind, lineLimit);
@@ -338,10 +393,11 @@ async function scanFilePair(stamp: string): Promise<GdeltFileScan> {
   const matched = await scanNgramLines(ngrams);
   const toc = await gzipLines(urls.toc, GDELT_MAX_TOC_COMPRESSED_BYTES,
     stamp, 'toc', GDELT_MAX_TOC_LINE_BYTES);
-  const resolved = await resolveTocLines(toc, matched.matched_docs, stamp);
+  const resolved = await resolveTocLines(toc, matched.matched_docs, stamp, matched);
   return { candidates: resolved.candidates, ngram_rows: matched.ngram_rows,
     matches_seen: matched.matches_seen, malformed_ngram_rows: matched.malformed_ngram_rows,
-    malformed_toc_rows: resolved.malformed_toc_rows, toc_resolution: resolved.toc_resolution };
+    malformed_toc_rows: resolved.malformed_toc_rows, toc_resolution: resolved.toc_resolution,
+    toc_coverage: resolved.toc_coverage };
 }
 
 type PairState = 'missing' | 'complete';
@@ -462,14 +518,20 @@ export async function runGdeltBatch(baseUrl: string, secret: string): Promise<Gd
         expected_chunks: expectedChunks, candidate_count: scan.candidates.length,
         ngram_rows: scan.ngram_rows, matches_seen: scan.matches_seen,
         malformed_ngram_rows: scan.malformed_ngram_rows,
-        malformed_toc_rows: scan.malformed_toc_rows });
+        malformed_toc_rows: scan.malformed_toc_rows, toc_coverage: scan.toc_coverage });
+      if (fileStart.ok !== true) throw new Error('gdelt_ingest_file_start_invalid');
+      if (scan.toc_coverage.exception) {
+        console.warn(JSON.stringify({ event: 'gdelt_toc_coverage_exception', file_stamp: stamp,
+          ...scan.toc_coverage }));
+      }
       if (fileStart.replayed === true) { replayed++; completedThrough = stamp; continue; }
       for (let index = 0; index < expectedChunks; index++) {
         await client.chunk({ run_id: runId, file_stamp: stamp, chunk_index: index,
           candidates: scan.candidates.slice(index * GDELT_INGEST_CHUNK_SIZE,
             (index + 1) * GDELT_INGEST_CHUNK_SIZE) });
       }
-      await client.completeFile({ run_id: runId, file_stamp: stamp });
+      const completed = await client.completeFile({ run_id: runId, file_stamp: stamp });
+      if (completed.ok !== true) throw new Error('gdelt_ingest_file_complete_invalid');
       newFiles++;
       completedThrough = stamp;
     }
