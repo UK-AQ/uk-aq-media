@@ -37,7 +37,8 @@ export type FacebookPublication = { id: number; article_id: number; publication_
   publication_reason: string; status: string; attempt_count: number; facebook_post_id: string | null;
   facebook_permalink_url: string | null; next_attempt_at: string | null;
   remote_request_started_at: string | null; last_attempted_at: string | null; created_at: string };
-export type FacebookArticle = { title: string; publisher: string; canonical_url: string };
+export type FacebookArticle = { title: string; publisher: string; canonical_url: string;
+  status: string };
 
 function boundCode(code: string): string {
   const value = typeof code === 'string' ? code.trim() : '';
@@ -152,7 +153,11 @@ export async function createFacebookPost(input: { token: string; title: string; 
       'definite_pre_dispatch');
   }
   try { await input.markRemoteRequestStarted(); }
-  catch { throw new FacebookProviderError('facebook_dispatch_marker_failed', 'local_state_conflict'); }
+  catch (error) {
+    // An editorial withdrawal is a definite outcome, not a marker conflict.
+    if (error instanceof FacebookProviderError && error.code === 'article_not_approved') throw error;
+    throw new FacebookProviderError('facebook_dispatch_marker_failed', 'local_state_conflict');
+  }
 
   let response: Response;
   try {
@@ -210,7 +215,7 @@ export async function loadFacebookPublication(db: D1Database, id: number): Promi
 }
 
 export async function loadFacebookArticle(db: D1Database, id: number): Promise<FacebookArticle | null> {
-  return db.prepare('SELECT title, publisher, canonical_url FROM media_articles WHERE id = ?').bind(id)
+  return db.prepare('SELECT title, publisher, canonical_url, status FROM media_articles WHERE id = ?').bind(id)
     .first<FacebookArticle>();
 }
 
@@ -232,9 +237,17 @@ export async function markFacebookRemoteRequestStarted(db: D1Database, id: numbe
   now: string): Promise<void> {
   const result = await db.prepare(`UPDATE media_facebook_publications
     SET remote_request_started_at = ?, updated_at = ?
-    WHERE id = ? AND status = 'posting' AND remote_request_started_at IS NULL`)
+    WHERE id = ? AND status = 'posting' AND remote_request_started_at IS NULL
+      AND EXISTS (SELECT 1 FROM media_articles
+        WHERE id = media_facebook_publications.article_id AND status = 'approved')`)
     .bind(now, now, id).run();
-  if (!result.meta.changes) throw new FacebookProviderError('facebook_dispatch_marker_failed', 'local_state_conflict');
+  if (result.meta.changes) return;
+  const withdrawn = await db.prepare(`SELECT 1 FROM media_facebook_publications p
+    JOIN media_articles a ON a.id = p.article_id
+    WHERE p.id = ? AND p.status = 'posting' AND p.remote_request_started_at IS NULL
+      AND a.status <> 'approved'`).bind(id).first();
+  if (withdrawn) throw new FacebookProviderError('article_not_approved', 'blocked');
+  throw new FacebookProviderError('facebook_dispatch_marker_failed', 'local_state_conflict');
 }
 
 export async function persistFacebookConfirmedPostId(db: D1Database, id: number,
@@ -559,6 +572,7 @@ async function publishOne(env: MediaDiscoveryEnv): Promise<void> {
   try {
     const article = await loadFacebookArticle(env.MEDIA_DB, publication.article_id);
     if (!article) throw new FacebookProviderError('facebook_article_missing', 'blocked');
+    if (article.status !== 'approved') throw new FacebookProviderError('article_not_approved', 'blocked');
     await validateAndRecordIdentity(env);
     created = await createFacebookPost({ token: env.UK_AQ_MEDIA_FACEBOOK_PAGE_TOKEN,
       ...article, template: settings.default_message_template,

@@ -160,6 +160,7 @@ export const BLUESKY_MANUAL_PUBLISH_HOLD_SQL =
 export function blueskyPublicationStatusLabel(status: string, error: unknown): string {
   if (status === 'blocked' && error === 'thumbnail_pending') return 'Waiting for thumbnail';
   if (status === 'blocked' && error === 'operator_cancelled') return 'Cancelled';
+  if (status === 'blocked' && error === 'article_not_approved') return 'Not sent: article not approved';
   if (status === 'blocked' && error === BLUESKY_RECONCILIATION_REQUIRED) return 'Reconciliation required';
   const labels: Record<string, string> = {
     queued: 'Queued', posting: 'Posting', posted: 'Posted', failed: 'Failed', blocked: 'Blocked',
@@ -175,6 +176,8 @@ export async function releaseBlueskyThumbnailPending(db: D1Database): Promise<nu
     SET status = 'queued', last_error_code = NULL, next_attempt_at = NULL, updated_at = ?
     WHERE publication_reason = 'auto_approved' AND status = 'blocked'
       AND last_error_code = 'thumbnail_pending'
+      AND EXISTS (SELECT 1 FROM media_articles article
+        WHERE article.id = media_bluesky_publications.article_id AND article.status = 'approved')
       AND EXISTS (
         SELECT 1 FROM media_bluesky_thumbnail_eligible_articles ready
         WHERE ready.article_id = media_bluesky_publications.article_id

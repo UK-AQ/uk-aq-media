@@ -17,7 +17,7 @@ type Publication = { id: number; article_id: number; publication_reason: string;
   attempt_count: number; record_key: string | null; created_at: string;
   remote_request_started_at: string | null; last_error_code: string | null;
   next_attempt_at: string | null; unconfirmed_dispatch_at: string | null };
-type Article = { canonical_url: string; original_url: string; title: string;
+type Article = { canonical_url: string; original_url: string; title: string; status?: string;
   publisher: string; og_image_url: string | null; image_policy: string; source_key: string;
   canonical_domain: string; source_image_policy: Source['image_policy'];
   source_content_fetch_policy?: Source['content_fetch_policy']; social_handle: string | null;
@@ -445,11 +445,15 @@ async function fail(db: D1Database, publication: Publication, claim: {
   attemptedAt: string; attemptCount: number; reconcileOnly: boolean; remotePossible: boolean;
 }, error: PublicationError, stage: PublicationStage): Promise<void> {
   const { attemptedAt, attemptCount, reconcileOnly, remotePossible } = claim;
-  const requiresReconciliation = error.code === RECORD_UNVERIFIED || (remotePossible && reconcileOnly);
+  // Raised only before createRecord, and only after any possible earlier dispatch
+  // was read back as RecordNotFound, so nothing remains to reconcile.
+  const withdrawn = error.code === 'article_not_approved';
+  const requiresReconciliation = !withdrawn &&
+    (error.code === RECORD_UNVERIFIED || (remotePossible && reconcileOnly));
   const waiting = !remotePossible && publication.publication_reason === 'auto_approved' &&
     error.code === 'thumbnail_missing';
   const retry = !reconcileOnly && error.transient && attemptCount < MAX_ATTEMPTS;
-  const finalReadPending = !requiresReconciliation && remotePossible && !retry;
+  const finalReadPending = !withdrawn && !requiresReconciliation && remotePossible && !retry;
   let status = error.transient || error.code === 'bluesky_attempts_exhausted' ? 'failed' : 'blocked';
   let code = error.code;
   if (requiresReconciliation) {
@@ -585,7 +589,7 @@ export async function consumeBluesky(message: Message<unknown>, env: MediaDiscov
   stage('claim_acquired', { mode: reconcileOnly ? 'reconciliation_only' : 'publication' });
   let wakeSettings = settings;
   try {
-    const article = await env.MEDIA_DB.prepare(`SELECT a.id, a.revision, a.canonical_url, a.original_url, a.title,
+    const article = await env.MEDIA_DB.prepare(`SELECT a.id, a.revision, a.status, a.canonical_url, a.original_url, a.title,
       a.publisher, a.og_image_url, a.image_platform_provenance, a.image_policy, a.source_key, s.canonical_domain,
       s.image_policy AS source_image_policy, s.content_fetch_policy AS source_content_fetch_policy,
       social.handle AS social_handle,
@@ -614,6 +618,9 @@ export async function consumeBluesky(message: Message<unknown>, env: MediaDiscov
       result = await readPost(auth, recordKey, canonicalUrl);
       stage('remote_record_reconciled', { record_found: Number(result !== null) });
     }
+    // A verified existing post is recorded whatever the editorial status now is.
+    // Otherwise nothing further may be done for a withdrawn article.
+    if (!result && article.status !== 'approved') throw new PublicationError('article_not_approved');
     if (reconcileOnly && !result) {
       throw new PublicationError(claim.remotePossible ? 'bluesky_record_not_found' : 'bluesky_attempts_exhausted');
     }
@@ -632,7 +639,8 @@ export async function consumeBluesky(message: Message<unknown>, env: MediaDiscov
       }
       stage('blob_uploading');
       const blob = await uploadBlob(auth, thumbnail);
-      // Record dispatch intent only while the claim, settings and thumbnail permission still hold.
+      // Record dispatch intent only while the claim, settings, article approval and
+      // thumbnail permission still hold.
       stage('remote_record_fencing');
       const dispatchAt = Date.now();
       const recordCreatedAt = new Date(dispatchAt).toISOString();
@@ -644,7 +652,8 @@ export async function consumeBluesky(message: Message<unknown>, env: MediaDiscov
             WHERE id = 1 AND publishing_enabled = 1 AND activation_event_id IS NOT NULL)
           AND EXISTS (SELECT 1 FROM media_articles a
             JOIN media_bluesky_thumbnail_eligible_articles ready ON ready.article_id = a.id
-            WHERE a.id = ? AND a.canonical_url = ? AND a.og_image_url IS ? AND a.image_policy = ?
+            WHERE a.id = ? AND a.status = 'approved' AND a.canonical_url = ?
+              AND a.og_image_url IS ? AND a.image_policy = ?
               AND (SELECT selection_type FROM media_article_image_selections WHERE article_id=a.id) IS ?
               AND (SELECT content_sha256 FROM media_article_image_selections WHERE article_id=a.id) IS ?
               AND a.revision = ?)`)
@@ -653,6 +662,10 @@ export async function consumeBluesky(message: Message<unknown>, env: MediaDiscov
           article.id, canonicalUrl, article.og_image_url, article.image_policy, article.selected_image_type ?? null,
           article.selected_image_content_sha256 ?? null, article.revision).run();
       if (!started.meta.changes) {
+        // Checked first: the eligibility view ignores editorial status.
+        const current = await env.MEDIA_DB.prepare('SELECT status FROM media_articles WHERE id = ?')
+          .bind(article.id).first<{ status: string }>();
+        if (current && current.status !== 'approved') throw new PublicationError('article_not_approved');
         const stillEligible = await env.MEDIA_DB.prepare(`SELECT a.id FROM media_articles a
           JOIN media_bluesky_thumbnail_eligible_articles ready ON ready.article_id = a.id
           WHERE a.id = ? AND a.og_image_url IS ? AND a.image_policy = ?`)
