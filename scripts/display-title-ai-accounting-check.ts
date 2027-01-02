@@ -67,6 +67,7 @@ assert.deepEqual(inspectDisplayTitleResponse({
   title: null,
   usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
   usage_status: 'usable',
+  invalid_output_reason: 'control_characters',
 });
 assert.deepEqual(inspectDisplayTitleResponse({
   usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
@@ -74,6 +75,7 @@ assert.deepEqual(inspectDisplayTitleResponse({
   title: null,
   usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
   usage_status: 'usable',
+  invalid_output_reason: 'missing_response',
 });
 
 const prepared = prepareDisplayTitleRequest({

@@ -14,6 +14,7 @@ import {
 import {
   D1DisplayTitleNeuronLedger, LocalRequestBudget, WorkersAiDisplayTitleProvider,
   displayTitleNeuronRates, suggestDisplayTitleExplicit,
+  DISPLAY_TITLE_AI_MINIMUM, DISPLAY_TITLE_AI_MAXIMUM,
 } from '@uk-aq-media/enrichment';
 import {
   applyGuardianImageRepairPlan, buildGuardianImageRepairPlan,
@@ -452,6 +453,41 @@ async function generateExplicitAiTitle(request: Request, env: MediaAdminEnv,
       `ai_title_generation_${outcome.reason}`);
   }
   if (outcome.status === 'failed') {
+    // A completed inference with unusable output is an unsuccessful editorial
+    // operation, not a connectivity failure. Use a 422 for the classified
+    // response because gateways can substitute 5xx error pages.
+    const outputPrefix = 'invalid_provider_output:';
+    if (outcome.reason.startsWith(outputPrefix)) {
+      const reason = outcome.reason.slice(outputPrefix.length);
+      const explanations: Record<string, string> = {
+        invalid_response_envelope: 'AI returned an unexpected response format.',
+        missing_response: 'AI returned no headline response.',
+        malformed_json: 'AI returned malformed JSON instead of a headline.',
+        invalid_response_schema: 'AI did not return the required display-title field in the expected format.',
+        control_characters: 'The AI headline contained a newline or control character.',
+        invalid_title_length: `The AI headline was outside the permitted ${DISPLAY_TITLE_AI_MINIMUM}–${DISPLAY_TITLE_AI_MAXIMUM} character length.`,
+        missing_letters_or_numbers: 'The AI headline contained no letters or numbers.',
+        unsupported_headline_script: 'The AI headline contained unsupported writing-system characters.',
+        unclassified_output: 'AI returned an unusable headline response.',
+      };
+      const detail = Object.hasOwn(explanations, reason) ? reason : 'unclassified_output';
+      const count = outcome.invalid_output_character_count;
+      const lengthDetail = detail === 'invalid_title_length' && typeof count === 'number' &&
+        Number.isSafeInteger(count) && count >= 0 &&
+        (count < DISPLAY_TITLE_AI_MINIMUM || count > DISPLAY_TITLE_AI_MAXIMUM)
+        ? { character_count: count, length_direction: count < DISPLAY_TITLE_AI_MINIMUM
+          ? 'too_short' : 'too_long' } : null;
+      const explanation = lengthDetail
+        ? `The AI headline was too ${lengthDetail.length_direction === 'too_short' ? 'short' : 'long'}: ${lengthDetail.character_count} ${lengthDetail.character_count === 1 ? 'character' : 'characters'} (permitted ${DISPLAY_TITLE_AI_MINIMUM}–${DISPLAY_TITLE_AI_MAXIMUM}).`
+        : explanations[detail];
+      console.warn(JSON.stringify({ event: 'display_title_ai_explicit_failed', article_id: id,
+        reason: 'invalid_provider_output', detail, ...(lengthDetail ?? {}) }));
+      return json({ error: { code: 'ai_title_generation_invalid_provider_output',
+        message: `${explanation} No AI suggestion was saved; the existing title is unchanged.` },
+        reason: detail, ...(lengthDetail ?? {}) }, 422);
+    }
+    console.warn(JSON.stringify({ event: 'display_title_ai_explicit_failed', article_id: id,
+      reason: outcome.reason }));
     throw new HttpError(502, `ai_title_generation_${outcome.reason}`);
   }
   const stored = await env.MEDIA_DB.prepare(EXPLICIT_DISPLAY_TITLE_UPDATE_SQL)
